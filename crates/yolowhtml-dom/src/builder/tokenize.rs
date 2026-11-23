@@ -21,8 +21,30 @@ pub(super) enum Next {
 }
 
 pub(super) fn is_ws(c: u8) -> bool {
-    matches!(c, b'\t' | b'\n' | b'\x0c' | b' ' | b'\r')
+    BYTE_CLASS[c as usize] & WS != 0
 }
+
+const WS: u8 = 1;
+const SLASH: u8 = 2;
+const GT: u8 = 4;
+const EQ: u8 = 8;
+const TAG_STOP: u8 = WS | SLASH | GT;
+const ATTR_NAME_STOP: u8 = WS | SLASH | GT | EQ;
+const ATTR_VAL_STOP: u8 = WS | GT;
+
+/// 256 字节分类表：一次查表替代 scan_tag 内层循环的多次分支比较。
+static BYTE_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'\t' as usize] = WS;
+    t[b'\n' as usize] = WS;
+    t[0x0c] = WS;
+    t[b' ' as usize] = WS;
+    t[b'\r' as usize] = WS;
+    t[b'/' as usize] = SLASH;
+    t[b'>' as usize] = GT;
+    t[b'=' as usize] = EQ;
+    t
+};
 
 /// 分词器找到的属性：名字和值在源字符串里的范围。
 pub(super) type RawAttr = ((usize, usize), (usize, usize));
@@ -100,13 +122,13 @@ pub(super) fn tokenize(src: &str, tb: &mut Builder<'_>) {
 /// 从标签名的第一个字符开始扫描一个标签，属性放进 `attrs`。到文件末尾还没结束的标签按规范丢弃。
 fn scan_tag(b: &[u8], mut i: usize, attrs: &mut Vec<RawAttr>) -> Option<TagToken> {
     let name_start = i;
-    while i < b.len() && !is_ws(b[i]) && b[i] != b'/' && b[i] != b'>' {
+    while i < b.len() && BYTE_CLASS[b[i] as usize] & TAG_STOP == 0 {
         i += 1;
     }
     let name = (name_start, i);
     attrs.clear();
     loop {
-        while i < b.len() && is_ws(b[i]) {
+        while i < b.len() && BYTE_CLASS[b[i] as usize] & WS != 0 {
             i += 1;
         }
         match b.get(i)? {
@@ -133,17 +155,17 @@ fn scan_tag(b: &[u8], mut i: usize, attrs: &mut Vec<RawAttr>) -> Option<TagToken
         // 属性名的第一个字符可以是 `=`
         let an_start = i;
         i += 1;
-        while i < b.len() && !is_ws(b[i]) && !matches!(b[i], b'/' | b'>' | b'=') {
+        while i < b.len() && BYTE_CLASS[b[i] as usize] & ATTR_NAME_STOP == 0 {
             i += 1;
         }
         let an = (an_start, i);
-        while i < b.len() && is_ws(b[i]) {
+        while i < b.len() && BYTE_CLASS[b[i] as usize] & WS != 0 {
             i += 1;
         }
         let mut value = (i, i);
         if b.get(i) == Some(&b'=') {
             i += 1;
-            while i < b.len() && is_ws(b[i]) {
+            while i < b.len() && BYTE_CLASS[b[i] as usize] & WS != 0 {
                 i += 1;
             }
             match *b.get(i)? {
@@ -156,7 +178,7 @@ fn scan_tag(b: &[u8], mut i: usize, attrs: &mut Vec<RawAttr>) -> Option<TagToken
                 b'>' => value = (i, i),
                 _ => {
                     let vs = i;
-                    while i < b.len() && !is_ws(b[i]) && b[i] != b'>' {
+                    while i < b.len() && BYTE_CLASS[b[i] as usize] & ATTR_VAL_STOP == 0 {
                         i += 1;
                     }
                     value = (vs, i);

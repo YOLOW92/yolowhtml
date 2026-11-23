@@ -4,9 +4,8 @@ use super::*;
 
 impl Renderer<'_> {
     /// 容器的子节点：连续的行内内容合成一个段落，遇到块级子元素就断开。
-    /// 白名单模式下，不在允许元素里的行内文字丢掉。
-    pub(super) fn blocks_of(&self, node: NodeR<'_>) -> Vec<Block> {
-        let mut blocks = Vec::new();
+    /// 白名单模式下，不在允许元素里的行内文字丢掉。直接追加进 `out`，避免每层 `<div>` 分配新 Vec。
+    pub(super) fn blocks_into(&self, node: NodeR<'_>, out: &mut Vec<Block>) {
         let mut inline = String::new();
         let keep = self.paragraph_allowed(&node);
         for child in node.children() {
@@ -15,28 +14,36 @@ impl Renderer<'_> {
             }
             if child.is_element() && self.acts_as_block(&child) {
                 if keep {
-                    flush_paragraph(&mut inline, &mut blocks);
+                    flush_paragraph(&mut inline, out);
                 } else {
                     inline.clear();
                 }
-                self.block(child, &mut blocks);
+                self.block(child, out);
             } else if !keep && self.should_rescue_inline(&child) {
                 // Article-mode whitelisting otherwise discards a standalone
                 // inline image (or figure image/math wrapper) between block elements.
                 inline.clear();
                 self.inline_into(child, &mut inline);
-                flush_paragraph(&mut inline, &mut blocks);
-            } else {
+                flush_paragraph(&mut inline, out);
+            } else if keep {
                 self.inline_into(child, &mut inline);
             }
         }
         if keep {
-            flush_paragraph(&mut inline, &mut blocks);
+            flush_paragraph(&mut inline, out);
         }
+    }
+
+    pub(super) fn blocks_of(&self, node: NodeR<'_>) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        self.blocks_into(node, &mut blocks);
         blocks
     }
 
     fn should_rescue_inline(&self, child: &NodeR<'_>) -> bool {
+        if self.mask.is_some_and(|m| m.keep_whole(child)) {
+            return true;
+        }
         if self.keep_data_images
             && child.descendants().any(|node| {
                 node.tag() == Some(Tag::Img)
@@ -76,6 +83,14 @@ impl Renderer<'_> {
     }
 
     pub(super) fn block(&self, node: NodeR<'_>, out: &mut Vec<Block>) {
+        if self.mask.is_some_and(|m| m.keep_whole(&node)) && !self.in_whole() {
+            Self::with_depth(&self.whole_depth, || self.block_inner(node, out));
+        } else {
+            self.block_inner(node, out);
+        }
+    }
+
+    fn block_inner(&self, node: NodeR<'_>, out: &mut Vec<Block>) {
         if let Some(m) = self.math(&node) {
             if let Math::Tex(tex, _) = m {
                 out.push(Block {
@@ -87,19 +102,30 @@ impl Renderer<'_> {
         }
         // GitHub 的文件视图把行号和代码分成两列：行号列是一串独立数字，代码列每行一个
         // `div`。行号列整块丢掉，代码列合并进一个围栏，否则行号会堆在正文前面。
-        if class_contains(&node, "react-line-numbers") {
-            return;
-        }
-        if class_contains(&node, "react-code-lines")
-            && let Some(block) = self.merged_code_lines(node)
+        if let Some(el) = element(&node)
+            && let Some(class) = el.attr("class")
+            && crate::classes::contains_ascii_ci(class, "react-")
         {
-            out.push(block);
-            return;
+            if crate::classes::contains_ascii_ci(class, "react-line-numbers") {
+                return;
+            }
+            if crate::classes::contains_ascii_ci(class, "react-code-lines")
+                && let Some(block) = self.merged_code_lines(node)
+            {
+                out.push(block);
+                return;
+            }
         }
-        let name = tag(&node).unwrap_or("");
-        match name {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                let level = (name.as_bytes()[1] - b'0') as usize;
+        match node.tag() {
+            Some(Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6) => {
+                let level = match node.tag() {
+                    Some(Tag::H1) => 1,
+                    Some(Tag::H2) => 2,
+                    Some(Tag::H3) => 3,
+                    Some(Tag::H4) => 4,
+                    Some(Tag::H5) => 5,
+                    _ => 6,
+                };
                 let text = single_line(&self.inline_children(node));
                 if !text.is_empty() {
                     out.push(Block {
@@ -108,16 +134,16 @@ impl Renderer<'_> {
                     });
                 }
             }
-            "hr" => out.push(Block {
+            Some(Tag::Hr) => out.push(Block {
                 kind: Kind::Other,
                 text: "---".into(),
             }),
-            "pre" => {
+            Some(Tag::Pre) => {
                 if let Some(b) = self.code_block(node) {
                     out.push(b);
                 }
             }
-            "blockquote" => {
+            Some(Tag::Blockquote) => {
                 let (blocks, indent) = self.nested(|| self.blocks_of(node));
                 // 超过嵌套上限：不再加 `>`，块原样交给外层（不拼接、不复制）
                 if !indent {
@@ -144,16 +170,16 @@ impl Renderer<'_> {
                 }
             }
             // `<menu>` 在语义上就是 `<ul>`（HTML 标准 §4.4.7），`<dir>` 是它的废弃写法，呈现相同
-            "ul" | "ol" | "menu" | "dir" => {
-                if let Some(b) = self.list(node, name == "ol") {
+            Some(Tag::Ul | Tag::Ol | Tag::Menu | Tag::Dir) => {
+                if let Some(b) = self.list(node, node.tag() == Some(Tag::Ol)) {
                     out.push(b);
                 }
             }
             // 已经在表格内部：内层表格不再展开成子表，按普通容器透传文字。
             // 排版型页面常见几十层嵌套 table，逐层展开会让单元格重复渲染，代价按深度指数增长。
-            "table" if self.flat => out.extend(self.blocks_of(node)),
-            "table" => self.table(node, out),
-            "dt" => {
+            Some(Tag::Table) if self.flat => self.blocks_into(node, out),
+            Some(Tag::Table) => self.table(node, out),
+            Some(Tag::Dt) => {
                 let text = single_line(&self.inline_children(node));
                 if !text.is_empty() {
                     out.push(Block {
@@ -162,11 +188,13 @@ impl Renderer<'_> {
                     });
                 }
             }
-            "figure" => Self::with_depth(&self.figure_depth, || out.extend(self.blocks_of(node))),
-            "figcaption" => {
-                Self::with_depth(&self.figcaption_depth, || out.extend(self.blocks_of(node)))
+            Some(Tag::Figure) => {
+                Self::with_depth(&self.figure_depth, || self.blocks_into(node, out))
             }
-            _ => out.extend(self.blocks_of(node)),
+            Some(Tag::Figcaption) => {
+                Self::with_depth(&self.figcaption_depth, || self.blocks_into(node, out))
+            }
+            _ => self.blocks_into(node, out),
         }
     }
 
@@ -326,7 +354,7 @@ impl Renderer<'_> {
         let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
         // 单行或单列的表格基本是排版用的，不当数据表
         if cells.len() < 2 || cols < 2 {
-            out.extend(self.as_flat().blocks_of(node));
+            self.as_flat().blocks_into(node, out);
             return;
         }
         let fmt_row = |r: &Vec<String>| {

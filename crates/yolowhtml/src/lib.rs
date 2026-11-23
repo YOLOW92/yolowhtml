@@ -12,6 +12,7 @@ mod article;
 mod barrier;
 mod classes;
 mod clean_html;
+mod content_model;
 mod coverage;
 mod dates;
 mod dom;
@@ -129,8 +130,15 @@ pub fn extract_metadata(html: &str, opts: &Options) -> Metadata {
     metadata::extract(&dom, html, base.as_ref())
 }
 
+fn maybe_resolve_streaming(dom: &mut Html<'_>) {
+    if dom.has_template() {
+        dom.resolve_streaming_slots();
+    }
+}
+
 pub fn process(html: &str, opts: &Options) -> Document {
-    let dom = Html::parse(html);
+    let mut dom = Html::parse(html);
+    maybe_resolve_streaming(&mut dom);
     process_dom(html, opts, &dom, None)
 }
 
@@ -141,7 +149,8 @@ pub fn process_with_workspace(
     opts: &Options,
     workspace: &mut ProcessWorkspace,
 ) -> Document {
-    let dom = Html::parse_with_scratch(html, &mut workspace.html);
+    let mut dom = Html::parse_with_scratch(html, &mut workspace.html);
+    maybe_resolve_streaming(&mut dom);
     let document = process_dom(html, opts, &dom, Some(&mut workspace.extract));
     workspace.html.recycle(dom);
     document
@@ -155,7 +164,8 @@ pub fn process_with_workspace_then<R>(
     workspace: &mut ProcessWorkspace,
     then: impl FnOnce(&Html<'_>, &Document) -> R,
 ) -> (Document, R) {
-    let dom = Html::parse_with_scratch(html, &mut workspace.html);
+    let mut dom = Html::parse_with_scratch(html, &mut workspace.html);
+    maybe_resolve_streaming(&mut dom);
     let document = process_dom(html, opts, &dom, Some(&mut workspace.extract));
     let extra = then(&dom, &document);
     workspace.html.recycle(dom);
@@ -193,7 +203,12 @@ fn process_dom(
     // 评测集上这比 Readability 式的"挑一个正文节点"更好：首页、产品页、落地页没有单一的文章节点，
     // 文章页的"文章信号"（og:type、单个 <article>）也不可靠。
     let body = dom.get(body_or_root(dom));
-    let mut metadata = metadata::extract(dom, html, base.as_ref());
+    let (mut metadata, raw_title) = metadata::extract_with_skipper(
+        dom,
+        html,
+        base.as_ref(),
+        opts.only_main_content.then_some(&skipper),
+    );
     // 文章页先试文章模式，成功就不用再按默认规则渲染一遍
     // 网站首页是列表页，不是一篇文章（很多站点在首页也写文章类的 JSON-LD）
     let home = base.as_ref().is_some_and(|u| {
@@ -205,28 +220,107 @@ fn process_dom(
     //   2) 结构上不是明确的列表/卡片/链接墙（见 article::clearly_not_article）。
     // 只做排除不做确认：实测"确认像文章"会误杀大量真文章页（WebMainBench −0.039），
     // 而只排除明显的非文章页几乎不损失收益。
+    // 两阶段级联架构（Cascade Classifier, Viola & Jones CVPR 2001 思想）：
+    //   1) 已声明为文章的页面先运行文章根定位，命中即按确定性严格/宽松文章渲染器直接输出
+    //      （保持 ~0.95 文章精度、文章身份边界与完整度警告语义，且零统计模型开销）；
+    //   2) 其余页面（约占真实网页 65%+：论坛、列表、商品、集合、文档、无声明文章、首页）
+    //      跳过昂贵的 Readability/容器仲裁与 Outline 构树，直接走 86 维纯 DOM 零分支对称树模型；
+    //   3) 极短合成页（< 8 块）、超限页或全页低置信页自动回退到既有确定性规则与放宽兜底链。
     let mut root_in_comments = false;
-    let article_shaped = !metadata.is_article && !article::clearly_not_article(dom, &skipper);
-    let article = (opts.only_main_content
-        && (metadata.is_article || article_shaped || try_article_everywhere())
-        && !home)
-        .then(|| {
-            let comments = &mut root_in_comments;
-            render_article(
+    let fallback_title = (opts.only_main_content && raw_title.is_none()).then(|| {
+        dom.root()
+            .descendants()
+            .find(|n| n.tag() == Some(yolowhtml_dom::Tag::Title))
+            .map(|n| n.text())
+    });
+    let raw_title_str = raw_title
+        .as_deref()
+        .or_else(|| fallback_title.as_ref().and_then(|o| o.as_deref()));
+    let title_sig = opts
+        .only_main_content
+        .then(|| raw_title_str.map(title_match::TitleSignature::new))
+        .flatten();
+
+    let og_article = metadata.is_article
+        || metadata
+            .extra
+            .iter()
+            .any(|(k, v)| k == "og:type" && v.eq_ignore_ascii_case("article"));
+    let mut article = if opts.only_main_content && metadata.is_article && !home {
+        select_article_candidates(
+            dom,
+            &mut skipper,
+            raw_title_str,
+            title_sig.as_ref(),
+            false,
+            &mut root_in_comments,
+        )
+        .and_then(|(root, strict, wl)| {
+            if !strict {
+                render_relaxed(&mut skipper, base.as_ref(), root, opts.keep_data_images)
+            } else {
+                render_strict(
+                    &mut skipper,
+                    base.as_ref(),
+                    Some(root),
+                    wl,
+                    opts.keep_data_images,
+                )
+            }
+        })
+    } else {
+        None
+    };
+
+    if article.is_none() && opts.only_main_content {
+        let pctx = content_model::features::PageContext {
+            is_declared_article: metadata.is_article,
+            has_og_article: og_article,
+            title_sig: title_sig.as_ref(),
+        };
+        article = content_model::select_mask(dom, &skipper, &pctx).and_then(|mask| {
+            let md = markdown::Renderer::new(base.as_ref(), &skipper)
+                .keep_data_images(opts.keep_data_images)
+                .mask(&mask)
+                .render(&[body]);
+            (!md.trim().is_empty()).then_some(md)
+        });
+    }
+
+    if article.is_none() && opts.only_main_content && !metadata.is_article && !home {
+        let article_shaped = !article::clearly_not_article(dom, &skipper);
+        if article_shaped || try_article_everywhere() {
+            article = select_article_candidates(
                 dom,
                 &mut skipper,
-                base.as_ref(),
+                raw_title_str,
+                title_sig.as_ref(),
                 article_shaped,
-                comments,
-                opts.keep_data_images,
+                &mut root_in_comments,
             )
-        })
-        .flatten();
+            .and_then(|(root, strict, wl)| {
+                if !strict {
+                    render_relaxed(&mut skipper, base.as_ref(), root, opts.keep_data_images)
+                } else {
+                    render_strict(
+                        &mut skipper,
+                        base.as_ref(),
+                        Some(root),
+                        wl,
+                        opts.keep_data_images,
+                    )
+                }
+            });
+        }
+    }
 
     // `unmarked_root` 是给没有文章标记的旧版式用的。它按"标题匹配 + 附近有成段文字"挑一个区域，
     // 碰上"导语在独立的小 `<article>` 里、正文在兄弟节点"的页面（食谱站常见）会只挑到导语。
     // 挑出来的区域连整页的 20% 都不到时，宁可回退到整页默认规则，也不要把正文丢掉。
-    let inferred = (opts.only_main_content && !metadata.is_article && !home)
+    // 只在结果实际会被用到时计算（文章模式未命中，或调用方要 plain_text / clean_html / fingerprints）。
+    let need_output_body =
+        article.is_none() || opts.plain_text || opts.fingerprints || opts.clean_html;
+    let inferred = (need_output_body && opts.only_main_content && !metadata.is_article && !home)
         .then(|| editorial::unmarked_root(dom, &skipper))
         .flatten()
         // <template> 里的内容浏览器不显示；整页可见文字为 0 时下面的占比检查会直接放行，先排除
@@ -444,45 +538,39 @@ const VIDEO_FALLBACK_MAX_CHARS: usize = 30;
 /// `editorial::unmarked_root` 挑出的区域至少要占整页（去掉评论区）这么多文字，否则视为误挑。
 const UNMARKED_MIN_SHARE: f64 = 0.2;
 
-/// 文章模式：页面声明是文章时，只渲染文章主体，里面用严格规则（trafilatura 的非正文标记、
-/// 标签白名单、链接密度）。主体有两个候选，照 trafilatura 的 compare_extraction 仲裁：
-/// 默认用容器规律找到的；它为空、Readability 打分找到的长一倍以上、或者它没有成段文字时，
-/// 改用 Readability 的。找不到主体、或者结果比参照少太多时返回 `None`，用默认结果。
-fn render_article(
-    dom: &Html<'_>,
+/// 文章模式候选挑选与仲裁（不拼 Markdown）。
+fn select_article_candidates<'a>(
+    dom: &'a Html<'a>,
     skipper: &mut extract::Skipper,
-    base: Option<&Url>,
+    raw_title: Option<&str>,
+    title_sig: Option<&title_match::TitleSignature>,
     shaped_only: bool,
     in_comments: &mut bool,
-    keep_data_images: bool,
-) -> Option<String> {
+) -> Option<(article::Root<'a>, bool, markdown::Whitelist)> {
     if skipper.is_relaxed() {
-        // 默认规则已经放宽过：页面上可用的文字本来就少，不再收窄
         return None;
     }
-    // 两个候选和参照都只数段落文字（按严格规则遍历计数，不拼 Markdown），最后只渲染选中的那个
     let outside_template = |r: &article::Root<'_>| !r.nodes.iter().any(dom::in_template);
-    // 页面标题只找一次：两种主体都按它补标题、收窄
-    let headline = article::page_headline(dom, skipper);
-    let container = article::container_root(dom, skipper, headline).filter(outside_template);
-    let scored = article::scored_root(dom, skipper, headline).filter(outside_template);
+    let headline = article::page_headline(dom, skipper, raw_title, title_sig);
+    let owner = article::headline_owner(dom, skipper, title_sig);
+    let container = article::container_root(dom, skipper, headline, owner, title_sig, raw_title)
+        .filter(outside_template);
     let measure = |skipper: &mut extract::Skipper, root: &Option<article::Root<'_>>| {
         root.as_ref().map(|r| {
             let chars = r.nodes.iter().map(|n| skipper.content_chars(n)).sum();
             skipper.set_strict(true, chars);
-            let wl = article::whitelist(&r.nodes, skipper);
+            let (wl, para) = article::whitelist_and_para(&r.nodes, skipper);
             let headline = r.headline.as_deref().map_or(0, dom::count_non_whitespace);
             let prose = headline
                 + r.nodes
                     .iter()
                     .map(|n| article::prose(n, skipper, wl))
                     .sum::<usize>();
-            let para = r.nodes.iter().any(|n| article::has_paragraph(n, skipper));
             skipper.set_strict(false, 0);
-            (prose, para)
+            (prose, para, wl)
         })
     };
-    let bound_to_headline = article::headline_owner(dom, skipper).is_some_and(|owner| {
+    let bound_to_headline = owner.is_some_and(|owner| {
         container.as_ref().is_some_and(|r| {
             r.nodes
                 .iter()
@@ -490,42 +578,62 @@ fn render_article(
         })
     });
     let a = measure(skipper, &container);
-    let r = measure(skipper, &scored);
-    let (root, got) = match (a, r) {
-        (Some((la, pa)), Some((lr, _))) => {
+    // 已按标题明确绑定到文章根且非空时，仲裁必选 `container`，无需再跑 Readability 打分
+    let (scored, r) = if bound_to_headline && a.is_some_and(|(la, _, _)| la > 0) {
+        (None, None)
+    } else {
+        let scored = article::scored_root(dom, skipper, headline, title_sig, raw_title)
+            .filter(outside_template);
+        let same_root = match (&container, &scored) {
+            (Some(c), Some(s)) => {
+                c.headline == s.headline
+                    && c.nodes.len() == s.nodes.len()
+                    && c.nodes.iter().zip(&s.nodes).all(|(x, y)| x.id() == y.id())
+            }
+            _ => false,
+        };
+        let r = if same_root {
+            a
+        } else {
+            measure(skipper, &scored)
+        };
+        (scored, r)
+    };
+    let (root, got, wl) = match (a, r) {
+        (Some((la, pa, wla)), Some((lr, _, wlr))) => {
             if la == 0 || !bound_to_headline && (lr > 2 * la || !pa && lr > la) {
-                (scored?, lr)
+                scored.map(|x| (x, lr, wlr))
             } else {
-                (container?, la)
+                container.map(|x| (x, la, wla))
             }
         }
-        (Some((la, _)), None) => (container?, la),
-        (None, Some((lr, _))) => (scored?, lr),
-        (None, None) => return None,
-    };
-    // 参照是"整页去掉评论、推荐这类块"：评论区很长的短文章，默认结果被评论撑大，
-    // 拿它比会把正确的短正文当成删多了
+        (Some((la, _, wla)), None) => container.map(|x| (x, la, wla)),
+        (None, Some((lr, _, wlr))) => scored.map(|x| (x, lr, wlr)),
+        (None, None) => None,
+    }?;
     let body = dom.body();
-    skipper.set_strict(true, skipper.content_chars(&body));
-    let full = article::prose(&body, skipper, markdown::Whitelist::Off);
-    skipper.set_strict(false, 0);
+    if got == 0 {
+        return None;
+    }
     let min_share = if shaped_only {
         ARTICLE_MIN_SHARE_SHAPED
     } else {
         ARTICLE_MIN_SHARE
     };
-    // 侧栏新闻卡片的摘要是别的文章，不算这一页的正文（只在可能不够时才数）
-    if got == 0
-        || !bound_to_headline
-            && (got as f64) < full as f64 * min_share
+    let body_content_chars = skipper.content_chars(&body);
+    // 数学上界剪枝：full <= body_content_chars，故当 bound_to_headline 或 got >= body_content_chars * min_share 时
+    // 绝不可能触发整页占比回退，省去整棵 <body> 的严格 prose 遍历。
+    if !bound_to_headline && (got as f64) < (body_content_chars as f64) * min_share {
+        skipper.set_strict(true, body_content_chars);
+        let full = article::prose(&body, skipper, markdown::Whitelist::Off);
+        skipper.set_strict(false, 0);
+        if (got as f64) < full as f64 * min_share
             && (got as f64)
                 < full.saturating_sub(article::card_chars(body, skipper)) as f64 * min_share
-    {
-        return None;
+        {
+            return None;
+        }
     }
-    // 兜底：连默认规则的全部文字（含链接文字，不算评论区）的 10% 都不到，多半是把页面类型
-    // 认错了：写了文章 JSON-LD 的产品页、列表页、图集，内容大多是链接卡片，文章模式会删光
-    let page_text = article::text_without_comments(&body, skipper);
     let chars = root.nodes.iter().map(|n| skipper.content_chars(n)).sum();
     skipper.set_strict(true, chars);
     let article_text: usize = root
@@ -534,17 +642,18 @@ fn render_article(
         .map(|n| article::text_without_comments(n, skipper))
         .sum();
     skipper.set_strict(false, 0);
-    if !bound_to_headline && (article_text as f64) < page_text as f64 * ARTICLE_MIN_DEFAULT_SHARE {
-        return None;
+    // 同理：page_text <= skipper.total_chars()，满足上界时省去整棵 <body> 的 text_without_comments 遍历。
+    if !bound_to_headline
+        && (article_text as f64) < (skipper.total_chars() as f64) * ARTICLE_MIN_DEFAULT_SHARE
+    {
+        let page_text = article::text_without_comments(&body, skipper);
+        if (article_text as f64) < page_text as f64 * ARTICLE_MIN_DEFAULT_SHARE {
+            return None;
+        }
     }
     *in_comments = coverage::in_comments(&root.nodes, skipper, body.id());
-    // 区域选对了、但严格规则（标签白名单、链接密度）在区域里删掉了一半以上的文字：多半是
-    // 正文本身就是列表、表格或成串的链接（维基的列表页、文档的目录式正文），这时按默认规则
-    // 渲染这个区域，只收窄范围、不再细筛（同 trafilatura：严格结果太短时退回较宽的抽取）
-    if (got as f64) < article_text as f64 * ARTICLE_MIN_STRICT_SHARE {
-        return render_relaxed(skipper, base, root, keep_data_images);
-    }
-    render_strict(skipper, base, Some(root), keep_data_images)
+    let strict = (got as f64) >= article_text as f64 * ARTICLE_MIN_STRICT_SHARE;
+    Some((root, strict, wl))
 }
 
 /// 文章主体按默认规则渲染（不加严格规则）；主体外面的标题放在最前面。
@@ -568,12 +677,12 @@ fn render_strict(
     skipper: &mut extract::Skipper,
     base: Option<&Url>,
     root: Option<article::Root<'_>>,
+    whitelist: markdown::Whitelist,
     keep_data_images: bool,
 ) -> Option<String> {
     let root = root?;
     let chars = root.nodes.iter().map(|n| skipper.content_chars(n)).sum();
     skipper.set_strict(true, chars);
-    let whitelist = article::whitelist(&root.nodes, skipper);
     let md = markdown::Renderer::new(base, skipper)
         .keep_data_images(keep_data_images)
         .whitelist(whitelist)

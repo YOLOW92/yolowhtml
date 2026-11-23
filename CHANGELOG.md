@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 — 2026-11-23
+
+- **Statistical DOM block content model (`yolowhtml`)**: Added an 86-feature pure-DOM block extraction pipeline combining composite text density (CETD), multilingual function-word density and character-class Shannon entropy, DEPTA sibling repetition groups with length coefficient of variation, and Kadane maximum subsequence segmentation with L1-resident branchless depth-5 oblivious decision trees (125 trees, 11.0 KiB, `i16` fixed-point leaves), word-weighted Bayes F1-optimal thresholding, and DOM-LCA-modulated two-state Viterbi decoding (`WCXB` blind test F1 `0.8843` → `0.8992`, `p = 0.0011`, time geomean `0.876x`; `WCXB` full 1,842-page F1 `0.8614` → `0.8823`, `p = 0.0001`, time geomean `0.886x`; `WebMainBench 545` OOD F1 `0.8530` → `0.8677`, `p = 0.0004`, time geomean `0.975x`).
+- **Structural consistency & React 18+ Streaming SSR slot resolution (`yolowhtml-dom` & `yolowhtml`)**: Added arena-level zero-copy `<div hidden id="S:x">` → `<template id="B:x">` Suspense slot resolution (`Html::resolve_streaming_slots`), post-decoding duplicate ellipsis-teaser suppression (preserving topper headlines), repeated ellipsis story-card rail suppression on single-article pages, and structured media/heading/table/code/formula rescue inside active content regions.
+- **Single-pass & zero-allocation speedups (`yolowhtml-dom` & `yolowhtml`)**: Accelerated tokenizer and tree construction with `memchr`, merged metadata and `htmldate` candidate collection into a single DOM pass with stack-allocated ASCII lowercase helpers, added an $O(1)$ fast path for attributeless elements in `Skipper::verdict_inner`, and eliminated intermediate `String` allocations in inline Markdown rendering (`perf_gate` blog `100KB` median `2.39 ms`, wiki `250KB` median `9.01 ms`).
+
 ## 0.1.2 — 2026-11-18
 
 - **Bounded input (`yolowhtml-dom` & `yolowhtml`)**: Source positions use 31 bits, so text past 2 GiB previously risked silent misreads. Inputs are now bounded at `MAX_INPUT_LEN` (1 GiB, after normalization) on a UTF-8 character boundary, decoded-text writes past the buffer limit are dropped cleanly, and `Html::is_truncated()` reports either case. `yolowhtml` surfaces truncation via `Coverage::input_truncated()` and an `input_truncated` warning.

@@ -122,6 +122,8 @@ struct Visible {
     chars: usize,
     link_chars: usize,
     links: usize,
+    /// 子树内可见元素标签数（含自身；供 CETD 文本密度 C_v / T_v 使用）。
+    tags: u32,
     images: u32,
     /// 包着图片的链接数（缩略图、卡片）。
     img_links: u32,
@@ -200,7 +202,72 @@ pub(crate) fn is_disclosure_header(node: &NodeR<'_>) -> bool {
         })
 }
 
-/// 自底向上一遍算出每个元素的可见文字统计和"有没有块级后代"。
+/// 永远不产出正文、且内部不会产生需渲染 HTML 块级后代的惰性标签（连 `Relax::Hidden` 也跳过）。
+#[inline]
+fn is_inert_non_content_tag(tag: Tag) -> bool {
+    use Tag::*;
+    matches!(
+        tag,
+        Script
+            | Style
+            | Noscript
+            | Template
+            | Head
+            | Title
+            | Meta
+            | Link
+            | Iframe
+            | Svg
+            | Canvas
+            | Object
+            | Embed
+            | Select
+            | Option
+            | Textarea
+            | Math
+    )
+}
+
+/// 仅对被硬跳过（如 `display:none`）但可能在 `Relax::Hidden` 兜底时重新渲染的子树计算 `has_block`，
+/// 跳过全部 `is_hidden`、`visible` 统计和 `count_non_whitespace`。
+fn fill_has_block_subtree(
+    html: &Html<'_>,
+    root_id: yolowhtml_dom::NodeId,
+    has_block: &mut [bool],
+    sub_stack: &mut Vec<yolowhtml_dom::NodeId>,
+    sub_post: &mut Vec<yolowhtml_dom::NodeId>,
+) {
+    sub_stack.clear();
+    sub_post.clear();
+    sub_stack.push(root_id);
+    while let Some(id) = sub_stack.pop() {
+        let node = html.get(id);
+        sub_post.push(id);
+        for child in node.children() {
+            if let Some(tag) = child.tag()
+                && !is_inert_non_content_tag(tag)
+            {
+                sub_stack.push(child.id());
+            }
+        }
+    }
+    for &id in sub_post.iter().rev() {
+        let node = html.get(id);
+        let mut block = false;
+        for child in node.children() {
+            let Some(tag) = child.tag() else { continue };
+            block |= is_block_tag(tag) || has_block[child.id().index()];
+            if block {
+                break;
+            }
+        }
+        has_block[id.index()] = block;
+    }
+}
+
+/// 剪枝先序遍历 + 自底向上一遍算出每个可见元素的文字统计和"有没有块级后代"。
+/// 惰性非正文子树（`<head>`/`<script>`/`<style>`/`<svg>`/`<template>` 等）与硬跳过子树
+/// 不进入 `order`，后续 `Outline`、CETD 密度与重复兄弟扫描也一并跳过这些死子树。
 fn compute(
     html: &Html<'_>,
     only_main: bool,
@@ -216,12 +283,6 @@ fn compute(
 ) {
     let n = html.len();
     order.clear();
-    order.extend(
-        html.root()
-            .descendants()
-            .filter(|d| d.is_element())
-            .map(|node| node.id()),
-    );
     visible.clear();
     if only_main {
         visible.resize(n, Visible::default());
@@ -232,15 +293,43 @@ fn compute(
     if only_main {
         text_counts.resize(n, UNCOUNTED_TEXT);
     }
-    for id in order.iter().rev() {
-        let node = html.get(*id);
-        let id = node.id().index();
-        let hard = only_main && is_hard_skip(&node);
-        let mut v = Visible::default();
+
+    let mut stack = Vec::with_capacity(64);
+    let mut sub_stack = Vec::new();
+    let mut sub_post = Vec::new();
+    stack.push(html.root().id());
+    while let Some(id) = stack.pop() {
+        let node = html.get(id);
+        if let Some(tag) = node.tag() {
+            if is_inert_non_content_tag(tag) {
+                continue;
+            }
+            if only_main && is_hard_skip(&node) {
+                fill_has_block_subtree(html, id, &mut has_block, &mut sub_stack, &mut sub_post);
+                continue;
+            }
+            order.push(id);
+        }
+        let base = stack.len();
+        for child in node.children() {
+            if child.is_element() {
+                stack.push(child.id());
+            }
+        }
+        stack[base..].reverse();
+    }
+
+    for &id in order.iter().rev() {
+        let node = html.get(id);
+        let idx = id.index();
+        let mut v = Visible {
+            tags: u32::from(only_main),
+            ..Visible::default()
+        };
         let mut block = false;
         for child in node.children() {
             if let Some(t) = child.as_text() {
-                if only_main && !hard {
+                if only_main {
                     let k = crate::dom::count_non_whitespace(t);
                     v.chars += k;
                     text_counts[child.id().index()] = k.min(UNCOUNTED_TEXT as usize - 1) as u32;
@@ -250,9 +339,10 @@ fn compute(
             let Some(tag) = child.tag() else { continue };
             let c = child.id().index();
             block |= is_block_tag(tag) || has_block[c];
-            if only_main && !hard {
+            if only_main {
                 let cv = visible[c];
                 v.chars += cv.chars;
+                v.tags += cv.tags;
                 v.images += cv.images + u32::from(tag == Tag::Img);
                 if tag == Tag::A {
                     v.link_chars += cv.chars;
@@ -269,9 +359,9 @@ fn compute(
                 }
             }
         }
-        has_block[id] = block;
+        has_block[idx] = block;
         if only_main {
-            visible[id] = v;
+            visible[idx] = v;
         }
     }
     (visible, has_block, text_counts, order)
@@ -303,13 +393,15 @@ impl Skipper {
         cache.resize_with(n, || Cell::new(0));
         let mut classes = std::mem::take(&mut scratch.classes);
         classes.clear();
-        classes.resize_with(n, || Cell::new(UNKNOWN));
         let mut features = std::mem::take(&mut scratch.features);
         features.clear();
-        features.resize_with(n, || Cell::new(u32::MAX));
         let mut attachments = std::mem::take(&mut scratch.attachments);
         attachments.clear();
-        attachments.resize_with(n, || Cell::new(0));
+        if only_main {
+            classes.resize_with(n, || Cell::new(UNKNOWN));
+            features.resize_with(n, || Cell::new(u32::MAX));
+            attachments.resize_with(n, || Cell::new(0));
+        }
         Self {
             only_main,
             strict: false,
@@ -372,6 +464,34 @@ impl Skipper {
             .unwrap_or_default();
     }
 
+    /// 节点 class/id 的分类，带缓存（无 class/id 属性时 O(1) 短路返回 0）。
+    fn classes_with_attrs(
+        &self,
+        node: &NodeR<'_>,
+        tag: Tag,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> u8 {
+        if class_attr.is_none() && id_attr.is_none() {
+            return 0;
+        }
+        let cell = &self.classes[node.id().index()];
+        let c = cell.get();
+        if c != UNKNOWN {
+            return c;
+        }
+        // 小标题按自己文字生成的锚点 id（`id="related-work"`）不当类名看，见 is_text_slug
+        let id = id_attr.filter(|id| {
+            !(matches!(
+                tag,
+                Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
+            ) && crate::classes::is_text_slug(id, &node.text()))
+        });
+        let c = crate::classes::token_class_of(class_attr, id);
+        cell.set(c);
+        c
+    }
+
     /// 节点 class/id 的分类，带缓存。
     fn classes(&self, node: &NodeR<'_>, el: Element<'_>) -> u8 {
         let cell = &self.classes[node.id().index()];
@@ -379,14 +499,29 @@ impl Skipper {
         if c != UNKNOWN {
             return c;
         }
-        // 小标题按自己文字生成的锚点 id（`id="related-work"`）不当类名看，见 is_text_slug
-        let id = el.attr("id").filter(|id| {
-            !(matches!(
-                el.tag(),
-                Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
-            ) && crate::classes::is_text_slug(id, &node.text()))
-        });
-        let c = crate::classes::token_class_of(el.attr("class"), id);
+        let (mut class_attr, mut id_attr) = (None, None);
+        for (name, value) in el.attrs() {
+            match name {
+                "class" => {
+                    class_attr.get_or_insert(value);
+                }
+                "id" => {
+                    id_attr.get_or_insert(value);
+                }
+                _ => {}
+            }
+        }
+        let c = if class_attr.is_none() && id_attr.is_none() {
+            0
+        } else {
+            let id = id_attr.filter(|id| {
+                !(matches!(
+                    el.tag(),
+                    Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
+                ) && crate::classes::is_text_slug(id, &node.text()))
+            });
+            crate::classes::token_class_of(class_attr, id)
+        };
         cell.set(c);
         c
     }
@@ -454,14 +589,24 @@ impl Skipper {
     }
 
     pub(crate) fn skip(&self, node: &NodeR<'_>) -> bool {
+        self.skip_in_mode(node, self.strict, self.strict_max_chars)
+    }
+
+    /// 按指定模式（默认或严格）查询跳过结论，复用双模式 2-bit 缓存且不修改 `self.strict`。
+    pub(crate) fn skip_in_mode(
+        &self,
+        node: &NodeR<'_>,
+        strict: bool,
+        strict_max_chars: usize,
+    ) -> bool {
         if !node.is_element() {
             return node.is_comment();
         }
         let cell = &self.cache[node.id().index()];
-        let shift = if self.strict { 2 } else { 0 };
+        let shift = if strict { 2 } else { 0 };
         let code = match (cell.get() >> shift) & 3 {
             0 => {
-                let code = self.verdict(node).code();
+                let code = self.verdict_in_mode(node, strict).code();
                 cell.set(cell.get() | code << shift);
                 code
             }
@@ -470,8 +615,54 @@ impl Skipper {
         match code {
             Verdict::KEEP => false,
             Verdict::SKIP => true,
-            _ => self.strict_small(node),
+            _ => strict && self.content_chars(node) <= strict_max_chars,
         }
+    }
+
+    /// 构造期已算好的硬跳过缓存（`visible[id].tags == 0` 等价于 `is_hard_skip`），O(1) 免重扫 `is_hidden`。
+    #[inline]
+    pub(crate) fn is_hard_skipped_cached(&self, node: &NodeR<'_>) -> bool {
+        self.only_main
+            && self.relaxed != Relax::Hidden
+            && self
+                .visible
+                .get(node.id().index())
+                .is_some_and(|v| v.tags == 0)
+    }
+
+    /// 硬跳过判断（脚本、样式、不可见元素、非文字按钮；不含软跳过规则），供 DOM 掩码渲染复用。
+    pub(crate) fn is_hard_skip_node(&self, node: &NodeR<'_>) -> bool {
+        if node.is_comment() {
+            return true;
+        }
+        let Some(el) = element(node) else {
+            return false;
+        };
+        if self.only_main && self.relaxed != Relax::Hidden {
+            if self
+                .visible
+                .get(node.id().index())
+                .is_some_and(|v| v.tags == 0)
+            {
+                return true;
+            }
+        } else {
+            if is_non_content_tag(el.tag()) && !is_text_button(node) {
+                return true;
+            }
+            if is_hidden(node) && self.relaxed != Relax::Hidden {
+                return true;
+            }
+        }
+        if self.only_main && crate::classes::is_visually_hidden(el) {
+            return true;
+        }
+        el.tag() == Tag::A && is_skip_link(node, el)
+    }
+
+    /// 供 `skip_in_mode` 计算严格模式允许删减的块字符上限。
+    pub(crate) fn strict_limit_for(root_chars: usize) -> usize {
+        (root_chars as f64 * STRICT_MAX_SHARE) as usize
     }
 
     /// 文章模式下块小到可以按"文章杂项"删掉：非链接文字不超过当前主体的上限。
@@ -493,7 +684,7 @@ impl Skipper {
     /// [`Self::skip`] 的缓存，不需要原因字符串）。
     #[allow(dead_code)]
     pub(crate) fn reason(&self, node: &NodeR<'_>) -> Option<&'static str> {
-        match self.verdict(node) {
+        match self.verdict_in_mode(node, self.strict) {
             Verdict::Keep => None,
             Verdict::Skip(why) => Some(why),
             Verdict::IfSmall(why) => self.strict_small(node).then_some(why),
@@ -502,25 +693,56 @@ impl Skipper {
 
     /// 跳过判断，和文章主体的大小上限无关：最后一条"文章杂项"规则只给出 [`Verdict::IfSmall`]，
     /// 由调用方按当前上限比较。
-    fn verdict(&self, node: &NodeR<'_>) -> Verdict {
-        Verdict::from(self.verdict_inner(node))
+    fn verdict_in_mode(&self, node: &NodeR<'_>, strict: bool) -> Verdict {
+        Verdict::from(self.verdict_inner(node, strict))
     }
 
-    fn verdict_inner(&self, node: &NodeR<'_>) -> Result<Option<&'static str>, &'static str> {
+    fn verdict_inner(
+        &self,
+        node: &NodeR<'_>,
+        strict: bool,
+    ) -> Result<Option<&'static str>, &'static str> {
         let Some(el) = element(node) else {
             return Ok(None);
         };
         let tag = el.tag();
-        if is_non_content_tag(tag) && !is_text_button(node) {
-            return Ok(Some("non-content tag"));
+        if self.only_main && self.relaxed != Relax::Hidden {
+            // `compute` 构造期已对每个元素算好 `is_hard_skip` 并编码为 `visible[id].tags == 0`，
+            // 直接 O(1) 复用，避免热路径对每个元素重复遍历属性检查 `is_hidden`。
+            if self
+                .visible
+                .get(node.id().index())
+                .is_some_and(|v| v.tags == 0)
+            {
+                return Ok(Some("hard skip"));
+            }
+        } else {
+            if is_non_content_tag(tag) && !is_text_button(node) {
+                return Ok(Some("non-content tag"));
+            }
+            if is_hidden(node) && self.relaxed != Relax::Hidden {
+                return Ok(Some("hidden"));
+            }
+            if !self.only_main {
+                return Ok(None);
+            }
         }
-        if is_hidden(node) && self.relaxed != Relax::Hidden {
-            return Ok(Some("hidden"));
+        let (mut class_attr, mut id_attr, mut role_attr) = (None, None, None);
+        for (name, value) in el.attrs() {
+            match name {
+                "class" => {
+                    class_attr.get_or_insert(value);
+                }
+                "id" => {
+                    id_attr.get_or_insert(value);
+                }
+                "role" => {
+                    role_attr.get_or_insert(value);
+                }
+                _ => {}
+            }
         }
-        if !self.only_main {
-            return Ok(None);
-        }
-        if crate::classes::is_visually_hidden(el) {
+        if class_attr.is_some_and(crate::classes::is_visually_hidden_class) {
             return Ok(Some("visually hidden"));
         }
         if matches!(tag, Tag::Nav | Tag::Aside | Tag::Footer) && !self.landmark_is_content(node) {
@@ -528,7 +750,9 @@ impl Skipper {
         }
         // 署名区是正文：作者行通常是纯链接，不能当链接墙剪掉。放在导航/侧栏/页脚判断之后：
         // 侧栏里的"本站作者"列表、页脚的作者框照常剪。
-        if crate::classes::is_author_list(el) {
+        if (class_attr.is_some() || id_attr.is_some())
+            && crate::classes::is_author_list_attrs(class_attr, id_attr)
+        {
             return Ok(None);
         }
         if tag == Tag::A {
@@ -538,9 +762,7 @@ impl Skipper {
         // wrappers consisting of a quote and its loader, never a recommendation
         // container that merely happens to contain a quote somewhere below it.
         if matches!(tag, Tag::Div | Tag::Section)
-            && el
-                .attr("class")
-                .is_some_and(|s| s.to_ascii_lowercase().contains("embed"))
+            && class_attr.is_some_and(|s| crate::classes::contains_ascii_ci(s, "embed"))
             && node.children().any(|n| n.tag() == Some(Tag::Blockquote))
             && node.children().all(|n| {
                 n.is_comment()
@@ -550,29 +772,38 @@ impl Skipper {
         {
             return Ok(None);
         }
-        // 页面标明的正文容器（itemprop="articleBody"、article-body、post-content……）本身不按
-        // 文章模式的规则删：正文本身可能就是一串链接（目录、合集）
-        let declared_body = self.strict
-            && (self.features(node) & crate::features::ANY_TIER != 0
-                || el
-                    .attr("itemprop")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("articleBody")));
-        let attachment = self.strict && self.editorial_attachment(node);
-        if self.strict && !declared_body && !attachment {
-            if crate::editorial::recommendation_list(node) {
-                return Ok(Some("article: attributed recommendation list"));
-            }
-            if crate::article::is_cleaned_tag(tag) && !is_disclosure_header(node) {
-                return Ok(Some("article: cleaned tag"));
-            }
-            if crate::article::link_dense(node, self) {
-                return Ok(Some("article: link dense"));
+        // 页面标明的正文容器（itemprop="articleBody"、article-body、post-content……）和
+        // 编辑附件只在严格规则真要删这个节点时才懒求值，避免对每个正文节点跑 Aho-Corasick 和祖先检查。
+        let mut protected_strict: Option<bool> = None;
+        let mut is_protected_strict = || -> bool {
+            *protected_strict.get_or_insert_with(|| {
+                let declared_body = self.features(node) & crate::features::ANY_TIER != 0
+                    || el
+                        .attr("itemprop")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("articleBody"));
+                declared_body || self.editorial_attachment(node)
+            })
+        };
+        if strict {
+            let strict_hit = if crate::editorial::recommendation_list(node) {
+                Some("article: attributed recommendation list")
+            } else if crate::article::is_cleaned_tag(tag) && !is_disclosure_header(node) {
+                Some("article: cleaned tag")
+            } else if crate::article::link_dense(node, self) {
+                Some("article: link dense")
+            } else {
+                None
+            };
+            if let Some(why) = strict_hit
+                && !is_protected_strict()
+            {
+                return Ok(Some(why));
             }
         }
         // 页面自己标出的正文区域（`<main>`、`role="main"`）不用软规则删
         if matches!(self.relaxed, Relax::All | Relax::Hidden)
             || matches!(tag, Tag::Body | Tag::Html)
-            || is_main_landmark(el)
+            || is_main_landmark(tag, role_attr)
         {
             return Ok(None);
         }
@@ -584,12 +815,21 @@ impl Skipper {
         if vis.chars >= self.protect_chars {
             return Ok(None);
         }
+        if !strict
+            && class_attr.is_none()
+            && id_attr.is_none()
+            && role_attr.is_none()
+            && tag != Tag::Header
+            && vis.links < LINK_BLOCK_MIN_LINKS
+        {
+            return Ok(None);
+        }
         let dense = vis.links >= LINK_BLOCK_MIN_LINKS
             && vis.link_chars as f64 >= vis.chars as f64 * LINK_BLOCK_MIN_SHARE;
         // 链接文字长（整句标题）或者带图的链接列表是内容卡片，首页和列表页上要留着；
         // 文章模式里它们是指向别的文章的推荐，不是这篇文章的正文
         let link_block = dense
-            && (self.strict
+            && (strict
                 || ((vis.link_chars as f64 / vis.links as f64) <= LINK_BLOCK_MAX_AVG_CHARS
                     && (vis.img_links as usize) * 2 < vis.links));
         // <main> 里的链接列表多半是内容本身（目录页、相册、分类列表），<article> 里的是文章的
@@ -599,9 +839,8 @@ impl Skipper {
             |e: Element<'_>| self.relaxed == Relax::LinkBlocks && e.attr("role") == Some("main");
         // 链接密集的块不可能是正文本身，文章模式里不受大小上限限制
         if link_block
-            && !declared_body
-            && !attachment
-            && (self.strict
+            && (!strict || !is_protected_strict())
+            && (strict
                 || !node.ancestors().any(|a| {
                     matches!(a.tag(), Some(Tag::Main | Tag::Article))
                         || a.as_element().is_some_and(in_relaxed_main)
@@ -615,15 +854,14 @@ impl Skipper {
             && self.landmarks(node).has_nav_below(node)
         {
             Ok(Some("header with nav"))
-        } else if el.attr("role").is_some_and(|r| SKIP_ROLES.contains(&r)) {
+        } else if role_attr.is_some_and(|r| SKIP_ROLES.contains(&r)) {
             Ok(Some("skip role"))
-        } else if self.classes(node, el) & (NEG | POS) == NEG {
+        } else if self.classes_with_attrs(node, tag, class_attr, id_attr) & (NEG | POS) == NEG {
             Ok(Some("negative class/id"))
-        } else if self.strict
-            && !declared_body
-            && !attachment
-            && (self.classes(node, el) & STRICT != 0
+        } else if strict
+            && (self.classes_with_attrs(node, tag, class_attr, id_attr) & STRICT != 0
                 || crate::article::is_furniture(node, el, self.features(node)))
+            && !is_protected_strict()
         {
             // 只有这条规则看块的大小：结论交给调用方按当前上限决定
             Err("article furniture")
@@ -688,6 +926,26 @@ impl Skipper {
             .copied()
             .unwrap_or_default();
         (v.chars, v.link_chars, v.links)
+    }
+
+    /// 子树可见元素标签数（CETD 分母 T_v，至少为 1）。
+    pub(crate) fn visible_tags(&self, node: &NodeR<'_>) -> usize {
+        self.visible
+            .get(node.id().index())
+            .map_or(1, |v| (v.tags as usize).max(1))
+    }
+
+    /// 缓存的 class/id 语义分类位（NEG / POS / JUMP / STRICT）。
+    pub(crate) fn class_bits(&self, node: &NodeR<'_>) -> u8 {
+        match node.as_element() {
+            Some(el) if !self.classes.is_empty() => self.classes(node, el),
+            _ => 0,
+        }
+    }
+
+    /// 构造 Skipper 时已算好的全树元素先序列表。
+    pub(crate) fn element_order(&self) -> &[yolowhtml_dom::NodeId] {
+        &self.order
     }
 
     pub(crate) fn editorial_attachment(&self, node: &NodeR<'_>) -> bool {

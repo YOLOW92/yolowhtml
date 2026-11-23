@@ -56,6 +56,10 @@ impl Span {
         self.len == 0
     }
 
+    pub(crate) fn byte_len(self) -> u32 {
+        self.len
+    }
+
     pub(crate) fn skip(self, n: usize) -> Span {
         Span {
             start: self.start + n as u32,
@@ -126,6 +130,8 @@ pub struct Html<'s> {
     pub(crate) attrs: Vec<Attr>,
     /// 输入超过 [`MAX_INPUT_LEN`]、或解码后的文字装不下，有内容没有解析。
     pub(crate) truncated: bool,
+    /// 文档中出现过 `<template>` 元素（供流式 Suspense 槽位解析零开销快速跳过）。
+    pub(crate) has_template: bool,
 }
 
 /// Reusable allocation storage for parsing consecutive documents on one
@@ -208,6 +214,11 @@ impl<'s> Html<'s> {
     /// 输入太大，有一部分内容被丢弃（见 [`MAX_INPUT_LEN`]）。为 `false` 时整份输入都解析了。
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// 文档中是否包含 `<template>` 元素。
+    pub fn has_template(&self) -> bool {
+        self.has_template
     }
 
     /// 节点总数。节点 id 的范围是 `0..len()`，可以用来开按节点下标索引的数组。

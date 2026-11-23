@@ -251,11 +251,11 @@ pub(crate) fn walk<'a>(root: NodeR<'a>, mut visit: impl FnMut(&NodeR<'a>) -> boo
 
 /// URL、meta、JSON-LD 这几步用到的元素：一遍轻量遍历就能拿到，大多数页面到这里就有结果。
 #[derive(Default)]
-struct Head<'a> {
-    canonical: Option<String>,
-    og_image: Option<String>,
-    metas: Vec<NodeR<'a>>,
-    scripts: Vec<NodeR<'a>>,
+pub(crate) struct Head<'a> {
+    pub(crate) canonical: Option<String>,
+    pub(crate) og_image: Option<String>,
+    pub(crate) metas: Vec<NodeR<'a>>,
+    pub(crate) scripts: Vec<NodeR<'a>>,
 }
 
 fn collect_head<'a>(html: &'a Html<'a>) -> Head<'a> {
@@ -348,15 +348,19 @@ fn collect_body<'a>(html: &'a Html<'a>) -> Body<'a> {
     b
 }
 
-fn run(
-    html: &Html<'_>,
+fn run<'a>(
+    html: &'a Html<'a>,
     source: &str,
     url: Option<&str>,
+    pre_head: Option<Head<'a>>,
     trace: Option<&mut Vec<(&'static str, Option<String>, u64)>>,
 ) -> Option<Date> {
     let b = Bounds::now();
     let collect_start = std::time::Instant::now();
     let head = std::cell::OnceCell::new();
+    if let Some(h) = pre_head {
+        let _ = head.set(h);
+    }
     let head = || head.get_or_init(|| collect_head(html));
     let body = std::cell::OnceCell::new();
     let body = || body.get_or_init(|| collect_body(html));
@@ -420,7 +424,17 @@ fn run(
 
 /// 页面的原始发布日期。`source` 是原始 HTML，`url` 是页面地址（没有时用 canonical 链接）。
 pub(crate) fn published(html: &Html<'_>, source: &str, url: Option<&str>) -> Option<Date> {
-    run(html, source, url, None)
+    run(html, source, url, None, None)
+}
+
+/// 复用 `metadata::extract` 已经收集好的头部元素，避免重复遍历整棵 DOM。
+pub(crate) fn published_with_head<'a>(
+    html: &'a Html<'a>,
+    source: &str,
+    url: Option<&str>,
+    head: Head<'a>,
+) -> Option<Date> {
+    run(html, source, url, Some(head), None)
 }
 
 /// 调试用：按真实流程（找到就停）找发布日期的耗时（纳秒），不含解析 HTML。
@@ -440,6 +454,6 @@ pub fn trace_published(
 ) -> Vec<(&'static str, Option<String>, u64)> {
     let html = Html::parse(source);
     let mut out = Vec::new();
-    run(&html, source, url, Some(&mut out));
+    run(&html, source, url, None, Some(&mut out));
     out
 }

@@ -25,6 +25,7 @@ mod entities;
 mod entity;
 mod select;
 mod serialize;
+mod streaming;
 mod tag;
 
 pub use dom::{

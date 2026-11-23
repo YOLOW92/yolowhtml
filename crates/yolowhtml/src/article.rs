@@ -111,10 +111,24 @@ pub(crate) fn text_without_comments(node: &NodeR<'_>, skipper: &Skipper) -> usiz
     total
 }
 
-/// 有没有成段的文字：某个没被跳过的 `<p>` 里至少有 80 个非链接字符。
+/// 有没有成段的文字：某个没被跳过的 `<p>` 里至少有 80 个非链接字符（跳过子树不进入）。
 pub(crate) fn has_paragraph(node: &NodeR<'_>, skipper: &Skipper) -> bool {
-    node.descendants()
-        .any(|d| d.tag() == Some(Tag::P) && skipper.content_chars(&d) >= 80 && !skipper.skip(&d))
+    fn walk(n: &NodeR<'_>, skipper: &Skipper) -> bool {
+        for c in n.children() {
+            let Some(tag) = c.tag() else { continue };
+            if skipper.skip(&c) {
+                continue;
+            }
+            if tag == Tag::P && skipper.content_chars(&c) >= 80 {
+                return true;
+            }
+            if c.first_child().is_some() && walk(&c, skipper) {
+                return true;
+            }
+        }
+        false
+    }
+    !(node.is_element() && skipper.skip(node)) && walk(node, skipper)
 }
 
 /// 文章模式里整个去掉的标签（trafilatura 的 MANUALLY_CLEANED 里 yolowhtml 默认还保留的那些）：
@@ -219,17 +233,20 @@ pub(crate) struct Root<'a> {
 }
 
 /// 容器规律找到的主体（[`find_root`]），带上标题区。
-/// `headline` 是页面标题（[`page_headline`]），每页只找一次。
+/// `headline` 是页面标题（[`page_headline`]），`owner` 是标题归属文章（[`headline_owner`]），每页各只找一次。
 pub(crate) fn container_root<'a>(
     dom: &'a Html<'a>,
     skipper: &Skipper,
     headline: Option<NodeR<'a>>,
+    owner: Option<NodeR<'a>>,
+    title_sig: Option<&TitleSignature>,
+    raw_title: Option<&str>,
 ) -> Option<Root<'a>> {
-    let (root, teaser) = find_root(dom, skipper, headline)?;
+    let (root, teaser) = find_root(dom, skipper, headline, owner)?;
     // 标题所在的 <article> 只是导语时，正文在它外面：标题从导语那里拿
     let (root, headline) = match teaser {
         Some(t) => (root, headline_text(&t)),
-        None => with_headline(dom, root, skipper, headline),
+        None => with_headline(dom, root, skipper, headline, title_sig, raw_title),
     };
     Some(Root {
         nodes: vec![root],
@@ -253,6 +270,8 @@ pub(crate) fn scored_root<'a>(
     dom: &'a Html<'a>,
     skipper: &Skipper,
     headline: Option<NodeR<'a>>,
+    title_sig: Option<&TitleSignature>,
+    raw_title: Option<&str>,
 ) -> Option<Root<'a>> {
     let mut nodes = crate::readability::content_nodes(dom, skipper)?;
     // 打分也可能落在两栏的公共容器上：和容器规律一样按标题收窄
@@ -266,7 +285,7 @@ pub(crate) fn scored_root<'a>(
             headline: None,
         });
     }
-    match with_headline(dom, first, skipper, headline) {
+    match with_headline(dom, first, skipper, headline, title_sig, raw_title) {
         // 扩到标题和正文的公共容器时，这个容器也可能连着侧栏（打分选中的本来就是侧栏的卡片列表）
         (region, None) if region.id() != first.id() => Some(Root {
             nodes: vec![narrow_to_headline(region, headline, skipper)],
@@ -276,19 +295,43 @@ pub(crate) fn scored_root<'a>(
     }
 }
 
-/// trafilatura 的规则：正文范围里 `<p>` 的文字够多时只输出白名单元素；不够时把 `div` 也算上
-/// （页面不用 `<p>` 排版）。
-pub(crate) fn whitelist(roots: &[NodeR<'_>], skipper: &Skipper) -> crate::markdown::Whitelist {
+/// trafilatura 的规则：一次剪枝遍历同时算出白名单（`<p>` 字数够多时只输出白名单元素）
+/// 和是否有成段文字（某个没被跳过的 `<p>` 至少 80 非链接字符）。跳过子树不再进入。
+pub(crate) fn whitelist_and_para(
+    roots: &[NodeR<'_>],
+    skipper: &Skipper,
+) -> (crate::markdown::Whitelist, bool) {
     use crate::markdown::Whitelist;
-    let p_chars: usize = roots
-        .iter()
-        .flat_map(|r| r.descendants())
-        .filter(|n| n.tag() == Some(Tag::P) && !skipper.skip(n))
-        .map(|n| skipper.visible_chars(&n))
-        .sum();
-    Whitelist::On {
-        div: p_chars < WHITELIST_MIN_P_CHARS,
+    fn walk(n: &NodeR<'_>, skipper: &Skipper, p_chars: &mut usize, has_para: &mut bool) {
+        for c in n.children() {
+            let Some(tag) = c.tag() else { continue };
+            if skipper.skip(&c) {
+                continue;
+            }
+            if tag == Tag::P {
+                *p_chars += skipper.visible_chars(&c);
+                if !*has_para && skipper.content_chars(&c) >= 80 {
+                    *has_para = true;
+                }
+            }
+            if c.first_child().is_some() {
+                walk(&c, skipper, p_chars, has_para);
+            }
+        }
     }
+    let mut p_chars = 0usize;
+    let mut has_para = false;
+    for r in roots {
+        if !(r.is_element() && skipper.skip(r)) {
+            walk(r, skipper, &mut p_chars, &mut has_para);
+        }
+    }
+    (
+        Whitelist::On {
+            div: p_chars < WHITELIST_MIN_P_CHARS,
+        },
+        has_para,
+    )
 }
 
 /// trafilatura 的 min_extracted_size（250）× 3。
@@ -304,7 +347,12 @@ const HEADER_EXTRA_SHARE: f64 = 1.0;
 const HEADER_EXTRA_CHARS: usize = 2000;
 
 /// 页面没有可见 `<h1>` 时，用文档标题补一个。标题过长（导航堆叠、站点拼接）时不补。
-fn document_title(dom: &Html<'_>, skipper: &Skipper) -> Option<String> {
+fn document_title(
+    dom: &Html<'_>,
+    skipper: &Skipper,
+    raw_title: Option<&str>,
+    title_sig: Option<&TitleSignature>,
+) -> Option<String> {
     let has_visible_h1 = skipper
         .outline(dom)
         .h1_in(&dom.root())
@@ -313,19 +361,33 @@ fn document_title(dom: &Html<'_>, skipper: &Skipper) -> Option<String> {
     if has_visible_h1 {
         return None;
     }
-    let title = dom
-        .root()
-        .descendants()
-        .find(|n| n.tag() == Some(Tag::Title))?
-        .text();
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let owned;
+    let raw = match raw_title {
+        Some(t) => t,
+        None => {
+            owned = dom
+                .root()
+                .descendants()
+                .find(|n| n.tag() == Some(Tag::Title))?
+                .text();
+            &owned
+        }
+    };
+    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     // [策略] 先验包 v0：0.81 的现值（更长的是导航堆叠、站点拼接，不当标题）
     if title.is_empty() || title.chars().count() > 200 {
         return None;
     }
     // 被裁掉的 <h1>（在页头、预览块里）和文档标题一致时用它的文字：文档标题常拼着站名、栏目
     // （"标题 - 栏目 | 站名"），<h1> 是文章自己的标题
-    let signature = TitleSignature::new(&title);
+    let local_sig;
+    let signature = match title_sig {
+        Some(s) => s,
+        None => {
+            local_sig = TitleSignature::new(&title);
+            &local_sig
+        }
+    };
     let h1 = skipper.outline(dom).h1_in(&dom.root()).find_map(|id| {
         Some(
             dom.get(id)
@@ -334,7 +396,7 @@ fn document_title(dom: &Html<'_>, skipper: &Skipper) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" "),
         )
-        .filter(|t| !t.is_empty() && title_agrees_with(&signature, t))
+        .filter(|t| !t.is_empty() && title_agrees_with(signature, t))
     });
     Some(h1.unwrap_or(title))
 }
@@ -346,6 +408,8 @@ fn with_headline<'a>(
     root: NodeR<'a>,
     skipper: &Skipper,
     page_title: Option<NodeR<'a>>,
+    title_sig: Option<&TitleSignature>,
+    raw_title: Option<&str>,
 ) -> (NodeR<'a>, Option<String>) {
     let inside = skipper.outline(dom).has_h1(&root);
     if inside {
@@ -385,12 +449,7 @@ fn with_headline<'a>(
         })
         .or_else(|| {
             scope?;
-            let title = dom
-                .root()
-                .descendants()
-                .find(|n| n.tag() == Some(Tag::Title))?
-                .text();
-            let signature = TitleSignature::new(&title);
+            let signature = title_sig?;
             skipper
                 .outline(dom)
                 .h1_in(&dom.root())
@@ -401,13 +460,13 @@ fn with_headline<'a>(
                         && !n
                             .ancestors()
                             .any(|a| skipper.skip(&a) || a.tag() == Some(Tag::Article))
-                        && title_agrees_with(&signature, &n.text())
+                        && title_agrees_with(signature, &n.text())
                 })
         })
     else {
         // 页面上唯一可见的标题可能在另一个被裁掉的预览块里（食谱站的 quickview 就是）。
         // 标题是正文的一部分：没有可见 <h1> 时退回文档标题，别让主体孤零零地没有标题。
-        return (root, document_title(dom, skipper));
+        return (root, document_title(dom, skipper, raw_title, title_sig));
     };
     if scope.is_some_and(|owner| !h1.ancestors().any(|a| a == owner)) {
         // Keep a document-level title without expanding the content into its
@@ -432,14 +491,12 @@ fn with_headline<'a>(
 
 /// Bind a document headline to its owning article, rather than choosing the
 /// largest article-shaped recommendation aggregate. Ambiguous owners abstain.
-pub(crate) fn headline_owner<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<NodeR<'a>> {
-    let title = dom
-        .root()
-        .descendants()
-        .find(|n| n.tag() == Some(Tag::Title))?
-        .text()
-        .to_lowercase();
-    let signature = TitleSignature::new(&title);
+pub(crate) fn headline_owner<'a>(
+    dom: &'a Html<'a>,
+    skipper: &Skipper,
+    title_sig: Option<&TitleSignature>,
+) -> Option<NodeR<'a>> {
+    let signature = title_sig?;
     let mut owner = None;
     for h in skipper
         .outline(dom)
@@ -450,7 +507,7 @@ pub(crate) fn headline_owner<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option
         if skipper.skip(&h) || h.ancestors().any(|a| skipper.skip(&a)) {
             continue;
         }
-        if !title_agrees_with(&signature, &h.text()) {
+        if !title_agrees_with(signature, &h.text()) {
             continue;
         }
         let Some(article) = h.ancestors().find(|a| a.tag() == Some(Tag::Article)) else {
@@ -474,8 +531,9 @@ fn find_root<'a>(
     dom: &'a Html<'a>,
     skipper: &Skipper,
     headline: Option<NodeR<'a>>,
+    owner: Option<NodeR<'a>>,
 ) -> Option<(NodeR<'a>, Option<NodeR<'a>>)> {
-    if let Some(owner) = headline_owner(dom, skipper) {
+    if let Some(owner) = owner {
         return Some(match teaser_body(dom, owner, skipper) {
             Some(body) => (body, Some(owner)),
             None => (owner, None),
@@ -485,41 +543,46 @@ fn find_root<'a>(
     const ITEMPROP: usize = 0;
     const ARTICLE: usize = 2;
     let mut best: [Option<(usize, NodeR<'a>)>; 5] = [None; 5];
-    let mut consider = |slot: usize, n: NodeR<'a>, chars: usize| {
-        if best[slot].is_none_or(|(c, _)| chars > c) {
-            best[slot] = Some((chars, n));
-        }
-    };
     let mut main = None;
-    for n in dom.root().descendants() {
-        let Some(e) = n.as_element() else { continue };
-        if main.is_none() && (e.tag() == Tag::Main || e.attr("role") == Some("main")) {
-            main = Some(n);
+    crate::dates::walk(dom.root(), |n| {
+        let Some(e) = n.as_element() else {
+            return false;
+        };
+        let tag = e.tag();
+        if matches!(
+            tag,
+            Tag::Script | Tag::Style | Tag::Svg | Tag::Noscript | Tag::Head
+        ) {
+            return false;
+        }
+        if main.is_none() && (tag == Tag::Main || e.attr("role") == Some("main")) {
+            main = Some(*n);
         }
         let itemprop = e.attr("itemprop").is_some_and(|v| {
             v.split_whitespace()
                 .any(|w| w.eq_ignore_ascii_case("articleBody"))
         });
-        let is_article = e.tag() == Tag::Article;
-        let f = if container(e) {
-            skipper.features(&n)
-        } else {
-            0
-        };
+        let is_article = tag == Tag::Article;
+        let f = if container(e) { skipper.features(n) } else { 0 };
         let tiers =
             f & (crate::features::TIER[0] | crate::features::TIER[1] | crate::features::TIER[2]);
         if !itemprop && !is_article && tiers == 0 {
-            continue;
+            return true;
         }
-        if skipper.skip(&n) {
-            continue;
+        if skipper.skip(n) {
+            return true;
         }
-        let chars = skipper.content_chars(&n);
+        let chars = skipper.content_chars(n);
+        let mut consider = |slot: usize| {
+            if best[slot].is_none_or(|(c, _)| chars > c) {
+                best[slot] = Some((chars, *n));
+            }
+        };
         if itemprop {
-            consider(ITEMPROP, n, chars);
+            consider(ITEMPROP);
         }
         if is_article {
-            consider(ARTICLE, n, chars);
+            consider(ARTICLE);
         }
         for (slot, bit) in [
             (1, crate::features::TIER[0]),
@@ -527,10 +590,11 @@ fn find_root<'a>(
             (4, crate::features::TIER[2]),
         ] {
             if tiers & bit != 0 {
-                consider(slot, n, chars);
+                consider(slot);
             }
         }
-    }
+        true
+    });
     // 按信号强弱的顺序取第一个够长的。`itemprop="articleBody"` 是页面自己标的正文，原样用；
     // 其余的（类名、<article>、往下收窄）可能连侧栏一起框进来，按标题再收一次
     for slot in [ITEMPROP, 1, ARTICLE, 3, 4] {
@@ -572,6 +636,10 @@ fn narrow_to_headline<'a>(
     let Some(headline) = headline.filter(|h| h.ancestors().any(|a| a == root)) else {
         return root;
     };
+    // 标题直接挂在 root 下时循环不会走任何祖先，不必扫描整棵子树找卡片摘要
+    if headline.parent().is_some_and(|p| p == root) {
+        return root;
+    }
     let cards = card_summaries(root, skipper);
     let prose = |n: &NodeR<'_>| {
         let cards: usize = cards
@@ -600,23 +668,22 @@ fn narrow_to_headline<'a>(
 const HEADLINE_MIN_TITLE_SHARE: f64 = 0.4;
 
 /// 页面标题：和文档标题一致、长度够的第一个可见 `<h1>` 或 `<h2>`。
-pub(crate) fn page_headline<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<NodeR<'a>> {
-    let title = dom
-        .root()
-        .descendants()
-        .find(|n| n.tag() == Some(Tag::Title))?
-        .text()
-        .to_lowercase();
+pub(crate) fn page_headline<'a>(
+    dom: &'a Html<'a>,
+    skipper: &Skipper,
+    raw_title: Option<&str>,
+    title_sig: Option<&TitleSignature>,
+) -> Option<NodeR<'a>> {
+    let (title, signature) = (raw_title?, title_sig?);
     let len = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).count();
-    let min_len = (len(&title) as f64 * HEADLINE_MIN_TITLE_SHARE).ceil() as usize;
-    let signature = TitleSignature::new(&title);
+    let min_len = (len(title) as f64 * HEADLINE_MIN_TITLE_SHARE).ceil() as usize;
     let candidates = skipper.outline(dom).h1_h2_in(&dom.root());
     candidates.into_iter().map(|id| dom.get(id)).find(|n| {
         matches!(n.tag(), Some(Tag::H1 | Tag::H2))
             && !skipper.skip(n)
             && {
                 let text = n.text();
-                len(&text) >= min_len && title_agrees_with(&signature, &text)
+                len(&text) >= min_len && title_agrees_with(signature, &text)
             }
             && !n.ancestors().any(|a| skipper.skip(&a))
     })
@@ -749,15 +816,39 @@ pub(crate) fn clearly_not_article(dom: &Html<'_>, skipper: &Skipper) -> bool {
     }
     let mut prose_chars = 0usize;
     let mut structured = 0usize;
-    for n in body.descendants() {
-        if skipper.skip(&n) {
-            continue;
+    // HTML5 §4.3.2 多个对等 <article>（论坛贴子串、列表流、商品卡片网格）：
+    // 若至少 3 个非跳过、有实质正文的顶层 <article> 且最大单篇占比不到一半，说明页面不是单篇文章。
+    let mut art_count = 0usize;
+    let mut art_sum = 0usize;
+    let mut art_max = 0usize;
+    let body_content = skipper.content_chars(&body);
+    // 剪枝遍历：已跳过的框架子树（nav/footer/aside/script/svg/hidden）不再进入，
+    // 避免导航列表项或隐藏区块干扰正文散文与结构化项的比例，同时省掉大量无效节点检查。
+    crate::dates::walk(body, |n| {
+        let Some(tag) = n.tag() else {
+            return false;
+        };
+        if skipper.skip(n) {
+            return false;
         }
-        match n.tag() {
-            Some(Tag::P) => prose_chars += skipper.content_chars(&n),
-            Some(Tag::Li | Tag::Td | Tag::Th) => structured += skipper.content_chars(&n),
+        match tag {
+            Tag::P => prose_chars += skipper.content_chars(n),
+            Tag::Li | Tag::Td | Tag::Th => structured += skipper.content_chars(n),
+            Tag::Article if !n.ancestors().any(|a| a.tag() == Some(Tag::Article)) => {
+                // 只统计顶层 <article>（避免把嵌套 <article> 重复计入）
+                let c = skipper.content_chars(n);
+                if c >= 60 {
+                    art_count += 1;
+                    art_sum += c;
+                    art_max = art_max.max(c);
+                }
+            }
             _ => {}
         }
+        true
+    });
+    if art_count >= 3 && art_max * 2 < art_sum && art_sum * 100 >= body_content * 35 {
+        return true;
     }
     // 列表项与表格单元格的文字是散文的 4 倍以上：商品列表、聚合页、数据表页
     structured >= prose_chars.max(1) * 4

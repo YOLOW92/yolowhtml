@@ -1,8 +1,9 @@
 use url::Url;
-use yolowhtml_dom::Html;
+use yolowhtml_dom::{Html, Tag};
 
 use crate::dates::{self, normalize};
-use crate::dom::{collapse_whitespace, element};
+use crate::dom::{NodeR, collapse_whitespace, element};
+use crate::extract::Skipper;
 use crate::jsonld;
 
 /// 页面元数据。字段对应 Firecrawl `metadata` 里的同名字段。
@@ -52,8 +53,19 @@ fn resolve(base: Option<&Url>, href: &str) -> String {
 }
 
 pub(crate) fn extract(html: &Html<'_>, source: &str, base: Option<&Url>) -> Metadata {
+    extract_with_skipper(html, source, base, None).0
+}
+
+/// 提取页面元数据并返回第一个 `<title>` 的原始文本（供后续文章模式复用，免重复扫 DOM）。
+pub(crate) fn extract_with_skipper(
+    html: &Html<'_>,
+    source: &str,
+    base: Option<&Url>,
+    skipper: Option<&Skipper>,
+) -> (Metadata, Option<String>) {
     let mut m = Metadata::default();
     let mut title_tag = None;
+    let mut raw_title = None;
     let mut og_title = None;
     let mut og_description = None;
     let mut ld_blocks = Vec::new();
@@ -63,129 +75,217 @@ pub(crate) fn extract(html: &Html<'_>, source: &str, base: Option<&Url>) -> Meta
     let mut time_modified = Vec::new();
     let mut citation_authors: Vec<String> = Vec::new();
     let mut citation_title = None;
+    let mut date_head = dates::Head::default();
 
-    crate::dates::walk(html.root(), |node| {
-        let Some(el) = element(node) else {
-            return false;
-        };
-        match el.name() {
-            "svg" | "style" | "code" | "pre" => return false,
-            "html" => {
-                if m.language.is_none() {
-                    m.language = el.attr("lang").and_then(clean);
+    // 一遍遍历同时完成 metadata 与 dates::Head 收集；in_content_skip 追踪 dates::collect_head
+    // 原先跳过的 <p>/<table>/<ul>/<ol> 子树，保证 dates::Head 逐节点一致。
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a>(
+        parent: NodeR<'a>,
+        in_content_skip: bool,
+        base: Option<&Url>,
+        m: &mut Metadata,
+        title_tag: &mut Option<String>,
+        raw_title: &mut Option<String>,
+        og_title: &mut Option<String>,
+        og_description: &mut Option<String>,
+        ld_blocks: &mut Vec<String>,
+        meta_published: &mut Vec<String>,
+        meta_modified: &mut Vec<String>,
+        time_modified: &mut Vec<String>,
+        citation_authors: &mut Vec<String>,
+        citation_title: &mut Option<String>,
+        date_head: &mut dates::Head<'a>,
+    ) {
+        for node in parent.children() {
+            let Some(el) = element(&node) else {
+                continue;
+            };
+            let tag = el.tag();
+            match tag {
+                Tag::Svg | Tag::Style | Tag::Code | Tag::Pre => continue,
+                Tag::Html => {
+                    if m.language.is_none() {
+                        m.language = el.attr("lang").and_then(clean);
+                    }
                 }
-            }
-            "title" if title_tag.is_none() => {
-                let text: String = node
-                    .descendants()
-                    .filter_map(|d| d.as_text().map(|t| t.to_string()))
-                    .collect();
-                title_tag = clean(&text);
-                return false;
-            }
-            "meta" => {
-                let key = el
-                    .attr("name")
-                    .or_else(|| el.attr("property"))
-                    .or_else(|| el.attr("itemprop"));
-                let (Some(key), Some(content)) = (key, el.attr("content").and_then(clean)) else {
-                    return false;
-                };
-                let lower = key.trim().to_ascii_lowercase();
-                match lower.as_str() {
-                    "description" => set_once(&mut m.description, content.clone()),
-                    "keywords" => set_once(&mut m.keywords, content.clone()),
-                    "robots" => set_once(&mut m.robots, content.clone()),
-                    "author" | "dc.creator" | "dcterms.creator" | "parsely-author"
-                    | "sailthru.author" | "article:author"
-                        if !content.starts_with("http") =>
+                Tag::Title if title_tag.is_none() => {
+                    let text: String = node.descendants().filter_map(|d| d.as_text()).collect();
+                    title_tag.clone_from(&clean(&text));
+                    if raw_title.is_none() {
+                        *raw_title = Some(text);
+                    }
+                    continue;
+                }
+                Tag::Meta => {
+                    if !in_content_skip {
+                        if date_head.og_image.is_none() && el.attr("property") == Some("og:image") {
+                            date_head.og_image = el.attr("content").map(str::to_string);
+                        }
+                        date_head.metas.push(node);
+                    }
+                    let key = el
+                        .attr("name")
+                        .or_else(|| el.attr("property"))
+                        .or_else(|| el.attr("itemprop"));
+                    let (Some(key), Some(content)) = (key, el.attr("content").and_then(clean))
+                    else {
+                        continue;
+                    };
+                    let lower = key.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "description" => set_once(&mut m.description, content.clone()),
+                        "keywords" => set_once(&mut m.keywords, content.clone()),
+                        "robots" => set_once(&mut m.robots, content.clone()),
+                        "author" | "dc.creator" | "dcterms.creator" | "parsely-author"
+                        | "sailthru.author" | "article:author"
+                            if !content.starts_with("http") =>
+                        {
+                            set_once(&mut m.author, content.clone())
+                        }
+                        "citation_author" => citation_authors.push(content.clone()),
+                        "citation_title" => set_once(citation_title, content.clone()),
+                        "citation_journal_title"
+                        | "citation_conference_title"
+                        | "citation_doi"
+                        | "citation_pdf_url"
+                        | "citation_arxiv_id" => {
+                            m.extra.push((key.trim().to_string(), content.clone()))
+                        }
+                        "og:title" => set_once(og_title, content.clone()),
+                        "og:description" => set_once(og_description, content.clone()),
+                        "article:published_time"
+                        | "datepublished"
+                        | "og:published_time"
+                        | "publishdate"
+                        | "pubdate"
+                        | "date"
+                        | "dc.date"
+                        | "dc.date.issued"
+                        | "dcterms.created"
+                        | "dcterms.issued"
+                        | "parsely-pub-date"
+                        | "sailthru.date" => meta_published.push(content.clone()),
+                        "article:modified_time"
+                        | "datemodified"
+                        | "og:updated_time"
+                        | "dcterms.modified"
+                        | "last-modified" => meta_modified.push(content.clone()),
+                        _ => {}
+                    }
+                    if lower.starts_with("og:")
+                        || lower.starts_with("twitter:")
+                        || lower.starts_with("article:")
+                        || lower.starts_with("dc.")
+                        || lower.starts_with("dcterms.")
                     {
-                        set_once(&mut m.author, content.clone())
+                        m.extra.push((key.trim().to_string(), content));
                     }
-                    "citation_author" => citation_authors.push(content.clone()),
-                    "citation_title" => set_once(&mut citation_title, content.clone()),
-                    "citation_journal_title"
-                    | "citation_conference_title"
-                    | "citation_doi"
-                    | "citation_pdf_url"
-                    | "citation_arxiv_id" => {
-                        m.extra.push((key.trim().to_string(), content.clone()))
+                    continue;
+                }
+                Tag::Script => {
+                    if !in_content_skip {
+                        date_head.scripts.push(node);
                     }
-                    "og:title" => set_once(&mut og_title, content.clone()),
-                    "og:description" => set_once(&mut og_description, content.clone()),
-                    "article:published_time"
-                    | "datepublished"
-                    | "og:published_time"
-                    | "publishdate"
-                    | "pubdate"
-                    | "date"
-                    | "dc.date"
-                    | "dc.date.issued"
-                    | "dcterms.created"
-                    | "dcterms.issued"
-                    | "parsely-pub-date"
-                    | "sailthru.date" => meta_published.push(content.clone()),
-                    "article:modified_time"
-                    | "datemodified"
-                    | "og:updated_time"
-                    | "dcterms.modified"
-                    | "last-modified" => meta_modified.push(content.clone()),
-                    _ => {}
-                }
-                if lower.starts_with("og:")
-                    || lower.starts_with("twitter:")
-                    || lower.starts_with("article:")
-                    || lower.starts_with("dc.")
-                    || lower.starts_with("dcterms.")
-                {
-                    m.extra.push((key.trim().to_string(), content));
-                }
-                return false;
-            }
-            "script" => {
-                if el
-                    .attr("type")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
-                {
-                    let text: String = node
-                        .children()
-                        .filter_map(|c| c.as_text().map(|t| t.to_string()))
-                        .collect();
-                    ld_blocks.push(text);
-                }
-                return false;
-            }
-            "time" if el.attr("itemprop") == Some("dateModified") => {
-                if let Some(dt) = el.attr("datetime") {
-                    time_modified.push(dt.to_string());
-                }
-                return false;
-            }
-            "link" => {
-                let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-                if let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) {
-                    let rels: Vec<&str> = rel.split_whitespace().collect();
-                    if rels.contains(&"canonical") {
-                        set_once(&mut m.canonical_url, resolve(base, href));
-                    }
-                    if rels.contains(&"icon") {
-                        set_once(&mut m.favicon, resolve(base, href));
-                    }
-                    if rels.contains(&"alternate")
-                        && let Some(lang) = el.attr("hreflang").map(str::trim)
-                        && !lang.is_empty()
-                        && m.alternates.len() < MAX_ALTERNATES
+                    if el
+                        .attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
                     {
-                        m.alternates
-                            .push((lang.to_ascii_lowercase(), resolve(base, href)));
+                        let text: String = node.children().filter_map(|c| c.as_text()).collect();
+                        ld_blocks.push(text);
                     }
+                    continue;
                 }
-                return false;
+                Tag::Time if el.attr("itemprop") == Some("dateModified") => {
+                    if let Some(dt) = el.attr("datetime") {
+                        time_modified.push(dt.to_string());
+                    }
+                    continue;
+                }
+                Tag::Link => {
+                    if !in_content_skip
+                        && date_head.canonical.is_none()
+                        && el.attr("rel").is_some_and(|r| {
+                            r.split_whitespace()
+                                .any(|x| x.eq_ignore_ascii_case("canonical"))
+                        })
+                    {
+                        date_head.canonical = el.attr("href").map(str::to_string);
+                    }
+                    if let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) {
+                        let rel = el.attr("rel").unwrap_or("");
+                        let mut is_canonical = false;
+                        let mut is_icon = false;
+                        let mut is_alternate = false;
+                        for r in rel.split_whitespace() {
+                            if r.eq_ignore_ascii_case("canonical") {
+                                is_canonical = true;
+                            } else if r.eq_ignore_ascii_case("icon") {
+                                is_icon = true;
+                            } else if r.eq_ignore_ascii_case("alternate") {
+                                is_alternate = true;
+                            }
+                        }
+                        if is_canonical {
+                            set_once(&mut m.canonical_url, resolve(base, href));
+                        }
+                        if is_icon {
+                            set_once(&mut m.favicon, resolve(base, href));
+                        }
+                        if is_alternate
+                            && let Some(lang) = el.attr("hreflang").map(str::trim)
+                            && !lang.is_empty()
+                            && m.alternates.len() < MAX_ALTERNATES
+                        {
+                            m.alternates
+                                .push((lang.to_ascii_lowercase(), resolve(base, href)));
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            _ => {}
+            if node.first_child().is_some() {
+                let next_skip =
+                    in_content_skip || matches!(tag, Tag::P | Tag::Table | Tag::Ul | Tag::Ol);
+                walk(
+                    node,
+                    next_skip,
+                    base,
+                    m,
+                    title_tag,
+                    raw_title,
+                    og_title,
+                    og_description,
+                    ld_blocks,
+                    meta_published,
+                    meta_modified,
+                    time_modified,
+                    citation_authors,
+                    citation_title,
+                    date_head,
+                );
+            }
         }
-        true
-    });
+    }
+
+    walk(
+        html.root(),
+        false,
+        base,
+        &mut m,
+        &mut title_tag,
+        &mut raw_title,
+        &mut og_title,
+        &mut og_description,
+        &mut ld_blocks,
+        &mut meta_published,
+        &mut meta_modified,
+        &mut time_modified,
+        &mut citation_authors,
+        &mut citation_title,
+        &mut date_head,
+    );
 
     // 论文站（arXiv、PubMed、Google Scholar）用 citation_* 声明作者，正文里往往只有链接列表。
     // 先收进 metadata；JSON-LD 有作者时仍然以 JSON-LD 为准（下面会覆盖）。
@@ -220,7 +320,8 @@ pub(crate) fn extract(html: &Html<'_>, source: &str, base: Option<&Url>) -> Meta
         m.author = ld.author;
     }
     let first_date = |c: &[String]| c.iter().find_map(|s| normalize(s));
-    m.published_time = dates::published(html, source, base.map(Url::as_str)).map(|d| d.render());
+    m.published_time = dates::published_with_head(html, source, base.map(Url::as_str), date_head)
+        .map(|d| d.render());
     m.modified_time = ld
         .modified
         .or_else(|| first_date(&meta_modified))
@@ -234,20 +335,23 @@ pub(crate) fn extract(html: &Html<'_>, source: &str, base: Option<&Url>) -> Meta
             .descendants()
             .filter(|n| {
                 n.as_element().is_some_and(|e| {
-                    e.name() == "article"
-                        || crate::features::compute(e) & crate::features::TIER[0] != 0
+                    e.tag() == Tag::Article
                         || e.attr("itemprop") == Some("articleBody")
+                        || skipper.map_or_else(|| crate::features::compute(e), |s| s.features(n))
+                            & crate::features::TIER[0]
+                            != 0
                 })
             })
             .filter(|n| {
                 let mut count = 0;
                 let mut chars = 0;
-                for p in n
-                    .descendants()
-                    .filter(|d| d.as_element().is_some_and(|e| e.name() == "p"))
-                {
+                for p in n.descendants().filter(|d| d.tag() == Some(Tag::P)) {
                     count += 1;
-                    chars += p.text().chars().count();
+                    for d in p.descendants() {
+                        if let Some(t) = d.as_text() {
+                            chars += t.chars().count();
+                        }
+                    }
                     if count >= 3 && chars >= 400 {
                         return true;
                     }
@@ -273,7 +377,7 @@ pub(crate) fn extract(html: &Html<'_>, source: &str, base: Option<&Url>) -> Meta
     {
         m.favicon = Some(u.to_string());
     }
-    m
+    (m, raw_title)
 }
 
 impl Metadata {

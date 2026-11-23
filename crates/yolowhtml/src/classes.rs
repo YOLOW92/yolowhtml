@@ -46,7 +46,11 @@ pub(crate) fn word_class(w: &str) -> u8 {
 /// 按整个 class/id 词元匹配，不做子串匹配：`authors-widget`、`related-authors`、
 /// `post-authors-box` 这类侧栏组件不算（0.72.8 子串匹配把它们全放进了正文）。
 pub(crate) fn is_author_list(el: Element<'_>) -> bool {
-    [el.attr("class"), el.attr("id")]
+    is_author_list_attrs(el.attr("class"), el.attr("id"))
+}
+
+pub(crate) fn is_author_list_attrs(class_attr: Option<&str>, id_attr: Option<&str>) -> bool {
+    [class_attr, id_attr]
         .into_iter()
         .flatten()
         // 下面的名字都含 "author"：值里没有它就不用切词比较（每个元素都要查）
@@ -69,6 +73,11 @@ pub(crate) fn is_author_list(el: Element<'_>) -> bool {
 /// 只给辅助技术看的文字（`VisuallyHidden`、`sr-only`、`screen-reader-text`）。正文模式里
 /// 这些文字对普通读者不可见，常常是"Repository navigation"这类区块标题。
 pub(crate) fn is_visually_hidden(el: Element<'_>) -> bool {
+    el.attr("class").is_some_and(is_visually_hidden_class)
+}
+
+#[inline]
+pub(crate) fn is_visually_hidden_class(class: &str) -> bool {
     const NEEDLES: [&str; 5] = [
         "visuallyhidden",
         "visually-hidden",
@@ -77,8 +86,7 @@ pub(crate) fn is_visually_hidden(el: Element<'_>) -> bool {
         "screenreader",
     ];
     const FIRST: [bool; 256] = first_bytes(&NEEDLES);
-    el.attr("class")
-        .is_some_and(|class| contains_any_ascii_ci_with(class, &NEEDLES, &FIRST))
+    contains_any_ascii_ci_with(class, &NEEDLES, &FIRST)
 }
 
 /// 各个词的首字母（大小写都算）：扫描时先查这张表，不是候选开头的字节直接跳过。
@@ -145,8 +153,8 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     .any(|i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
-pub(crate) fn is_main_landmark(el: Element<'_>) -> bool {
-    el.tag() == yolowhtml_dom::Tag::Main || el.attr("role") == Some("main")
+pub(crate) fn is_main_landmark(tag: yolowhtml_dom::Tag, role: Option<&str>) -> bool {
+    tag == yolowhtml_dom::Tag::Main || role == Some("main")
 }
 pub(crate) fn token_class(el: Element<'_>) -> u8 {
     token_class_of(el.attr("class"), el.attr("id"))

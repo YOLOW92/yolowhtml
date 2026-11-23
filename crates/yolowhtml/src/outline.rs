@@ -46,7 +46,10 @@ impl Outline {
             let mut end = self.pre[id.index()];
             for c in node.children() {
                 if c.is_element() {
-                    end = end.max(self.end[c.id().index()]);
+                    let ce = self.end[c.id().index()];
+                    if ce != NOT_ELEMENT {
+                        end = end.max(ce);
+                    }
                 }
             }
             self.end[id.index()] = end;

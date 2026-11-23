@@ -128,11 +128,14 @@ fn contains_landmark(node: &NodeR<'_>) -> bool {
 /// 每个带 style 的元素都要查，这里是热路径。
 fn style_contains(style: &str, needle: &[u8]) -> bool {
     let bytes = style.as_bytes();
+    let Some(&first) = needle.first() else {
+        return true;
+    };
     let ws = |b: u8| b.is_ascii_whitespace() || b == b'\x0b';
-    (0..bytes.len()).any(|start| {
-        let mut i = start;
-        for &want in needle {
-            while i < bytes.len() && ws(bytes[i]) && i > start {
+    memchr::memchr2_iter(first, first.to_ascii_uppercase(), bytes).any(|start| {
+        let mut i = start + 1;
+        for &want in &needle[1..] {
+            while i < bytes.len() && ws(bytes[i]) {
                 i += 1;
             }
             if i >= bytes.len() || bytes[i].to_ascii_lowercase() != want {

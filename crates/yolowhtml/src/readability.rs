@@ -7,8 +7,6 @@
 //! 容器按标签和 class/id 词加减分，最后乘以 (1 − 链接密度)。分数最高的容器再按 Readability 的规则
 //! 往上找共同祖先，并带上分数够高或者像正文段落的兄弟元素。
 
-use std::collections::HashMap;
-
 use yolowhtml_dom::{Html, NodeId, Tag};
 
 use crate::dom::NodeR;
@@ -22,11 +20,18 @@ const MIN_ALTERNATIVES: usize = 3;
 /// 正文：分数最高的容器和要一起输出的兄弟元素，按文档顺序。找不到时返回 `None`。
 pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<Vec<NodeR<'a>>> {
     let body = dom.body();
-    let mut scores: HashMap<NodeId, f64> = HashMap::new();
+    if skipper.skip(&body) || body.ancestors().any(|a| a.is_element() && skipper.skip(&a)) {
+        return None;
+    }
+    let n = dom.len();
+    // 扁平数组按节点下标存候选分（NaN 表示未入围），配合 touched 列表避免 HashMap 哈希开销
+    let mut scores = vec![f64::NAN; n];
+    let mut touched: Vec<NodeId> = Vec::new();
     // 每个节点子树的可见逗号数，按需算一次记住：计分的段落互相嵌套时（层层 `<section>`），
     // 逐个从头数子树会把同一段文字按嵌套深度重复数很多遍
-    let mut commas = vec![UNCOUNTED; dom.len()];
-    let init = |n: &NodeR<'_>| -> f64 {
+    let mut commas = vec![UNCOUNTED; n];
+
+    fn init(n: &NodeR<'_>, skipper: &Skipper) -> f64 {
         let base = match n.tag() {
             Some(Tag::Div) => 5.0,
             Some(Tag::Pre | Tag::Td | Tag::Blockquote) => 3.0,
@@ -44,58 +49,77 @@ pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<
             _ => 0.0,
         };
         base + class_weight(skipper.features(n))
-    };
+    }
 
-    for node in body.descendants() {
-        let Some(tag) = node.tag() else { continue };
-        let scored = match tag {
-            Tag::P
-            | Tag::Td
-            | Tag::Pre
-            | Tag::Section
-            | Tag::H2
-            | Tag::H3
-            | Tag::H4
-            | Tag::H5
-            | Tag::H6 => true,
-            Tag::Div => !skipper.has_block_descendant(&node),
-            _ => false,
-        };
-        if !scored || skipped(&node, skipper) {
-            continue;
-        }
-        // Readability 先删掉"不太可能是正文"的块；这里不删，只是不让它们里面的段落计分
-        if node
-            .ancestors()
-            .take(6)
-            .any(|a| unlikely(skipper.features(&a), &a))
-        {
-            continue;
-        }
-        let chars = skipper.visible_chars(&node);
-        if chars < MIN_PARAGRAPH_CHARS {
-            continue;
-        }
-        let commas = visible_commas(&node, skipper, &mut commas);
-        let score = 1.0 + (commas + 1) as f64 + (chars / 100).min(3) as f64;
-        for (level, a) in node
-            .ancestors()
-            .filter(|a| a.is_element())
-            .take(5)
-            .enumerate()
-        {
-            if a.tag() == Some(Tag::Html) {
-                break;
+    // 剪枝 DFS：跳过的子树直接不进；unlikely_mask 低 6 位记录近 6 层祖先是否命中 unlikely，
+    // 省掉每个节点向上爬祖先链的 O(depth) 开销
+    fn walk<'a>(
+        parent: NodeR<'a>,
+        unlikely_mask: u8,
+        skipper: &Skipper,
+        scores: &mut [f64],
+        touched: &mut Vec<NodeId>,
+        commas: &mut [u32],
+    ) {
+        for node in parent.children() {
+            let Some(tag) = node.tag() else { continue };
+            if skipper.skip(&node) {
+                continue;
             }
-            let divider = match level {
-                0 => 1.0,
-                1 => 2.0,
-                l => l as f64 * 3.0,
-            };
-            *scores.entry(a.id()).or_insert_with(|| init(&a)) += score / divider;
+            if unlikely_mask == 0 {
+                let scored = match tag {
+                    Tag::P
+                    | Tag::Td
+                    | Tag::Pre
+                    | Tag::Section
+                    | Tag::H2
+                    | Tag::H3
+                    | Tag::H4
+                    | Tag::H5
+                    | Tag::H6 => true,
+                    Tag::Div => !skipper.has_block_descendant(&node),
+                    _ => false,
+                };
+                if scored {
+                    let chars = skipper.visible_chars(&node);
+                    if chars >= MIN_PARAGRAPH_CHARS {
+                        let c = visible_commas(&node, skipper, commas);
+                        let score = 1.0 + (c + 1) as f64 + (chars / 100).min(3) as f64;
+                        for (level, a) in node
+                            .ancestors()
+                            .filter(|a| a.is_element())
+                            .take(5)
+                            .enumerate()
+                        {
+                            if a.tag() == Some(Tag::Html) {
+                                break;
+                            }
+                            let divider = match level {
+                                0 => 1.0,
+                                1 => 2.0,
+                                l => l as f64 * 3.0,
+                            };
+                            let idx = a.id().index();
+                            if scores[idx].is_nan() {
+                                scores[idx] = init(&a, skipper);
+                                touched.push(a.id());
+                            }
+                            scores[idx] += score / divider;
+                        }
+                    }
+                }
+            }
+            // 有子元素时才继续递归，并更新近 6 层 unlikely 位掩码
+            if node.first_child().is_some() {
+                let u = unlikely(skipper.features(&node), &node);
+                let next_mask = ((unlikely_mask << 1) | u8::from(u)) & 0x3F;
+                walk(node, next_mask, skipper, scores, touched, commas);
+            }
         }
     }
-    if scores.is_empty() {
+
+    walk(body, 0, skipper, &mut scores, &mut touched, &mut commas);
+    if touched.is_empty() {
         return None;
     }
     let final_score = |id: NodeId| {
@@ -106,14 +130,15 @@ pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<
         } else {
             link_chars as f64 / chars as f64
         };
-        scores[&id] * (1.0 - density)
+        scores[id.index()] * (1.0 - density)
     };
     // 候选得有点正文：Readability 按类名给容器加的 25 分，会让几乎没字的 `main_video`
     // 这类块压过真正的正文
-    let mut top: Vec<(NodeId, f64)> = scores
-        .keys()
-        .filter(|&&id| skipper.content_chars(&dom.get(id)) >= MIN_CANDIDATE_CHARS)
-        .map(|&id| (id, final_score(id)))
+    let mut top: Vec<(NodeId, f64)> = touched
+        .iter()
+        .copied()
+        .filter(|&id| skipper.content_chars(&dom.get(id)) >= MIN_CANDIDATE_CHARS)
+        .map(|id| (id, final_score(id)))
         .collect();
     top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.truncate(TOP_CANDIDATES);
@@ -140,14 +165,18 @@ pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<
         }
     }
     // 父元素分数更高就往上走；低于三分之一就停
-    let mut last = scores.get(&best).map_or(best_score, |_| final_score(best));
+    let mut last = if scores[best.index()].is_nan() {
+        best_score
+    } else {
+        final_score(best)
+    };
     let threshold = last / 3.0;
     let mut cur = dom.get(best);
     while let Some(p) = cur
         .parent()
         .filter(|p| p.tag() != Some(Tag::Body) && p.is_element())
     {
-        if scores.contains_key(&p.id()) {
+        if !scores[p.id().index()].is_nan() {
             let s = final_score(p.id());
             if s < threshold {
                 break;
@@ -172,9 +201,11 @@ pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<
         cur = p;
     }
     let top_node = cur;
-    let top_score = scores
-        .get(&top_node.id())
-        .map_or(best_score, |_| final_score(top_node.id()));
+    let top_score = if scores[top_node.id().index()].is_nan() {
+        best_score
+    } else {
+        final_score(top_node.id())
+    };
 
     // 兄弟元素：分数够高，或者是像正文的段落
     let Some(parent) = top_node.parent() else {
@@ -198,7 +229,7 @@ pub(crate) fn content_nodes<'a>(dom: &'a Html<'a>, skipper: &Skipper) -> Option<
             Some(c) if !top_class.is_empty() && c == top_class => top_score * 0.2,
             _ => 0.0,
         };
-        let score = scores.get(&s.id()).map(|_| final_score(s.id()));
+        let score = (!scores[s.id().index()].is_nan()).then(|| final_score(s.id()));
         let append = if score.is_some_and(|v| v + bonus >= sibling_threshold) {
             true
         } else if s.tag() == Some(Tag::P) {

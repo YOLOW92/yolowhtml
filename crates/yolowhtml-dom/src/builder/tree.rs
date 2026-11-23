@@ -143,13 +143,20 @@ impl<'a> Builder<'a> {
         let before = self.buf.len();
         let start = if a.is_owned() && a.end() == before {
             a.offset()
+        } else if !a.is_owned() {
+            self.buf.push_str(&self.src[a.offset()..a.end()]);
+            before
         } else {
-            let s = self.str(a).to_string();
+            let s = self.buf[a.offset()..a.end()].to_string();
             self.buf.push_str(&s);
             before
         };
-        let s = self.str(b).to_string();
-        self.buf.push_str(&s);
+        if !b.is_owned() {
+            self.buf.push_str(&self.src[b.offset()..b.end()]);
+        } else {
+            let s = self.buf[b.offset()..b.end()].to_string();
+            self.buf.push_str(&s);
+        }
         if self.buf.len() > self.buf_limit {
             // 装不下就只留前半段 `a`（它原来的位置仍然有效），丢掉后半段
             self.buf.truncate(before);
@@ -185,6 +192,9 @@ impl<'a> Builder<'a> {
     /// 把分词器暂存的属性写进属性表，同名的只留第一个。
     pub(super) fn take_attrs(&mut self) -> (u32, u32) {
         let start = self.attrs.len() as u32;
+        if self.scratch.is_empty() {
+            return (start, 0);
+        }
         let scratch = std::mem::take(&mut self.scratch);
         // 属性多于 LINEAR_DEDUP_MAX 时才建，之后都查它
         let mut seen: Option<HashSet<String>> = None;
@@ -194,7 +204,10 @@ impl<'a> Builder<'a> {
                 Some(set) => !set.insert(self.str(name).to_owned()),
                 None => {
                     let kept = &self.attrs[start as usize..];
-                    let dup = kept.iter().any(|a| self.str(a.name) == self.str(name));
+                    let name_len = name.byte_len();
+                    let dup = kept.iter().any(|a| {
+                        a.name.byte_len() == name_len && self.str(a.name) == self.str(name)
+                    });
                     if !dup && kept.len() >= LINEAR_DEDUP_MAX {
                         let mut set: HashSet<String> =
                             kept.iter().map(|a| self.str(a.name).to_owned()).collect();
@@ -219,6 +232,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn create_ns(&mut self, tag: Tag, name: (usize, usize), ns: Namespace) -> u32 {
+        if tag == Tag::Template {
+            self.has_template = true;
+        }
         let name = if tag == Tag::Other {
             self.lower_span(name)
         } else {

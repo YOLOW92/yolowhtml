@@ -15,7 +15,8 @@ impl Renderer<'_> {
         if nested {
             self.inline_children_into(node, out);
         } else {
-            out.push_str(&wrap(&self.inline_children(node), marker));
+            let inner = self.inline_children(node);
+            push_wrapped(&inner, marker, out);
         }
     }
 
@@ -57,16 +58,16 @@ impl Renderer<'_> {
         match el.tag() {
             Tag::Br => out.push('\n'),
             Tag::Wbr => {}
-            Tag::Img => out.push_str(&self.image(el)),
+            Tag::Img => self.push_image(el, out),
             Tag::Strong | Tag::B => self.emphasis(node, &[Tag::Strong, Tag::B], "**", out),
             Tag::Em | Tag::I => self.emphasis(node, &[Tag::Em, Tag::I], "*", out),
             Tag::Del | Tag::S | Tag::Strike => {
                 self.emphasis(node, &[Tag::Del, Tag::S, Tag::Strike], "~~", out)
             }
             Tag::Code | Tag::Kbd | Tag::Samp | Tag::Tt => {
-                out.push_str(&inline_code(&collapse_whitespace(&raw_text(&node))))
+                push_inline_code(&collapse_whitespace(&raw_text(&node)), out)
             }
-            Tag::A => out.push_str(&self.link(node, el)),
+            Tag::A => self.push_link(node, el, out),
             // `<q>` 的引号由呈现层加（HTML 标准 §15.3.4 的 `quotes`），作者不写；去掉标签时补上。
             // 外层用双引号、里层用单引号，和英文默认的引号层级一致
             Tag::Q => {
@@ -89,66 +90,111 @@ impl Renderer<'_> {
         }
     }
 
-    pub(super) fn link(&self, node: NodeR<'_>, el: Element<'_>) -> String {
+    pub(super) fn push_link(&self, node: NodeR<'_>, el: Element<'_>, out: &mut String) {
         let inner = self.inline_children(node);
-        let text = single_line(&inner);
         let Some(href) = el.attr("href").map(str::trim) else {
-            return inner;
+            out.push_str(&inner);
+            return;
         };
         if href.is_empty()
             || href.starts_with('#')
-            || href.to_ascii_lowercase().starts_with("javascript:")
+            || href
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
         {
-            return inner;
+            out.push_str(&inner);
+            return;
         }
-        if text.is_empty() {
-            return String::new();
+        if inner.split_whitespace().next().is_none() {
+            return;
         }
-        let url = self.resolve(href);
         let (lead, trail) = edges(&inner);
-        format!("{lead}[{text}]({url}){trail}")
+        out.push_str(lead);
+        out.push('[');
+        push_single_line(&inner, out);
+        out.push_str("](");
+        self.push_resolved(href, out);
+        out.push(')');
+        out.push_str(trail);
     }
 
-    pub(super) fn image(&self, el: Element<'_>) -> String {
+    pub(super) fn push_image(&self, el: Element<'_>, out: &mut String) {
         let Some(src) = image_src(el, self.keep_data_images) else {
-            return String::new();
+            return;
         };
-        let alt = single_line(&collapse_whitespace(el.attr("alt").unwrap_or("")));
-        let title = single_line(&collapse_whitespace(el.attr("title").unwrap_or("")));
-        let title = if title.is_empty() {
-            String::new()
-        } else {
-            format!(" \"{}\"", title.replace('\\', "\\\\").replace('"', "\\\""))
-        };
-        format!(
-            "![{}]({}{title})",
-            alt.replace(['[', ']'], ""),
-            if self.keep_data_images
-                && src
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-            {
-                src.to_string()
-            } else {
-                self.resolve(src)
+        out.push_str("![");
+        if let Some(alt_raw) = el.attr("alt")
+            && !alt_raw.is_empty()
+        {
+            let collapsed = collapse_whitespace(alt_raw);
+            let mut first = true;
+            for w in collapsed.split_whitespace() {
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                if w.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
+                    for c in w.chars() {
+                        if c != '[' && c != ']' {
+                            out.push(c);
+                        }
+                    }
+                } else {
+                    out.push_str(w);
+                }
             }
-        )
+        }
+        out.push_str("](");
+        if self.keep_data_images
+            && src
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
+            out.push_str(src);
+        } else {
+            self.push_resolved(src, out);
+        }
+        if let Some(title_raw) = el.attr("title")
+            && !title_raw.is_empty()
+        {
+            let title = single_line(&collapse_whitespace(title_raw));
+            if !title.is_empty() {
+                out.push_str(" \"");
+                for c in title.chars() {
+                    if c == '\\' || c == '"' {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+        }
+        out.push(')');
     }
 
-    pub(super) fn resolve(&self, href: &str) -> String {
+    fn push_resolved(&self, href: &str, out: &mut String) {
         let resolved = match self.base {
             Some(base) => base.join(href).map(|u| u.to_string()).ok(),
             None => Url::parse(href).map(|u| u.to_string()).ok(),
         };
-        let s = resolved.unwrap_or_else(|| href.to_string());
-        s.replace(' ', "%20")
-            .replace('(', "%28")
-            .replace(')', "%29")
+        let s = resolved.as_deref().unwrap_or(href);
+        if !s
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b' ' | b'(' | b')'))
+        {
+            out.push_str(s);
+            return;
+        }
+        for c in s.chars() {
+            match c {
+                ' ' => out.push_str("%20"),
+                '(' => out.push_str("%28"),
+                ')' => out.push_str("%29"),
+                _ => out.push(c),
+            }
+        }
     }
-}
-
-pub(super) fn class_contains(node: &NodeR<'_>, needle: &str) -> bool {
-    element(node).is_some_and(|el| class_contains_el(el, needle))
 }
 
 pub(super) fn class_contains_el(el: Element<'_>, needle: &str) -> bool {
@@ -160,15 +206,39 @@ pub(super) fn class_contains_el(el: Element<'_>, needle: &str) -> bool {
 /// `data-lazy-src`、`data-original` 或 `srcset` 里；默认不输出 `data:` 地址。
 pub(super) fn image_src(el: Element<'_>, keep_data_images: bool) -> Option<&str> {
     let usable = |s: &&str| {
-        !s.is_empty()
-            && !s.starts_with('#')
-            && match Url::parse(s) {
-                Ok(u) => {
-                    matches!(u.scheme(), "http" | "https")
-                        || (keep_data_images && u.scheme() == "data")
-                }
-                Err(_) => true,
+        let s = *s;
+        if s.is_empty() || s.starts_with('#') {
+            return false;
+        }
+        // 快路径：常见 http/https/相对路径直接放行，免每张图走一遍完整 Url::parse
+        if s.starts_with('/') || s.starts_with('.') {
+            return true;
+        }
+        if s.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || s.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return true;
+        }
+        if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+            return keep_data_images;
+        }
+        // 无 scheme（不含 ':' 或 '/' 先于 ':'）必为相对路径，Url::parse 返回 Err → true
+        let has_scheme = s
+            .as_bytes()
+            .iter()
+            .take_while(|&&b| !matches!(b, b'/' | b'?' | b'#'))
+            .any(|&b| b == b':');
+        if !has_scheme {
+            return true;
+        }
+        match Url::parse(s) {
+            Ok(u) => {
+                matches!(u.scheme(), "http" | "https") || (keep_data_images && u.scheme() == "data")
             }
+            Err(_) => true,
+        }
     };
     ["src", "data-src", "data-lazy-src", "data-original"]
         .iter()
@@ -197,30 +267,50 @@ pub(super) fn edges(s: &str) -> (&'static str, &'static str) {
     (lead, trail)
 }
 
-pub(super) fn wrap(inner: &str, marker: &str) -> String {
-    let text = single_line(inner);
-    if text.is_empty() {
-        return inner.to_string();
+fn push_wrapped(inner: &str, marker: &str, out: &mut String) {
+    if inner.split_whitespace().next().is_none() {
+        out.push_str(inner);
+        return;
     }
     let (lead, trail) = edges(inner);
-    format!("{lead}{marker}{text}{marker}{trail}")
+    out.push_str(lead);
+    out.push_str(marker);
+    push_single_line(inner, out);
+    out.push_str(marker);
+    out.push_str(trail);
 }
 
-pub(super) fn inline_code(text: &str) -> String {
+fn push_inline_code(text: &str, out: &mut String) {
     let text = text.trim();
     if text.is_empty() {
-        return String::new();
+        return;
     }
-    let mut ticks = "`".to_string();
+    if !text.as_bytes().contains(&b'`') {
+        out.push('`');
+        out.push_str(text);
+        out.push('`');
+        return;
+    }
+    let mut tick_count = 1usize;
+    let mut ticks = String::from("`");
     while text.contains(&ticks) {
+        tick_count += 1;
         ticks.push('`');
     }
-    let pad = if text.starts_with('`') || text.ends_with('`') {
-        " "
-    } else {
-        ""
-    };
-    format!("{ticks}{pad}{text}{pad}{ticks}")
+    let pad = text.starts_with('`') || text.ends_with('`');
+    for _ in 0..tick_count {
+        out.push('`');
+    }
+    if pad {
+        out.push(' ');
+    }
+    out.push_str(text);
+    if pad {
+        out.push(' ');
+    }
+    for _ in 0..tick_count {
+        out.push('`');
+    }
 }
 
 /// 折叠成一行：换行和连续空格都变成单个空格，去掉首尾空白。

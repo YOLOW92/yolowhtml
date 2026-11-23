@@ -39,109 +39,127 @@ pub(super) fn url_date(url: &str, b: &Bounds) -> Option<Date> {
     from(&URL_DATE, url).or_else(|| from(&URL_DATE_COMPACT, path))
 }
 
-/// 表示发布日期的 meta 名字（htmldate 的 DATE_ATTRIBUTES）。
-pub(super) const DATE_ATTRIBUTES: &[&str] = &[
-    "analyticsattributes.articledate",
-    "article.created",
-    "article_date_original",
-    "article:post_date",
-    "article.published",
-    "article:published",
-    "article:published_date",
-    "article:published_time",
-    "article:publicationdate",
-    "bt:pubdate",
-    "citation_date",
-    "citation_publication_date",
-    "content_create_date",
-    "created",
-    "cxenseparse:recs:publishtime",
-    "date",
-    "date_created",
-    "date_published",
-    "datecreated",
-    "dateposted",
-    "datepublished",
-    "dc.date",
-    "dc.created",
-    "dc.date.created",
-    "dc.date.issued",
-    "dc.date.publication",
-    "dcsext.articlefirstpublished",
-    "dcterms.created",
-    "dcterms.date",
-    "dcterms.issued",
-    "dc:created",
-    "dc:date",
-    "displaydate",
-    "doc_date",
-    "field-name-post-date",
-    "gentime",
-    "mediator_published_time",
-    "meta",
-    "og:article:published",
-    "og:article:published_time",
-    "og:datepublished",
-    "og:pubdate",
-    "og:publish_date",
-    "og:published_time",
-    "og:question:published_time",
-    "og:regdate",
-    "originalpublicationdate",
-    "parsely-pub-date",
-    "pdate",
-    "ptime",
-    "pubdate",
-    "publishdate",
-    "publish_date",
-    "publish_time",
-    "publish-date",
-    "published-date",
-    "published_date",
-    "published_time",
-    "publisheddate",
-    "publication_date",
-    "rbpubdate",
-    "release_date",
-    "rnews:datepublished",
-    "sailthru.date",
-    "shareaholic:article_published_time",
-    "timestamp",
-    "twt-published-at",
-    "video:release_date",
-    "vr:published_time",
-];
-pub(super) const NAME_MODIFIED: &[&str] = &[
-    "lastdate",
-    "lastmod",
-    "lastmodified",
-    "last-modified",
-    "modified",
-    "utime",
-];
-pub(super) const PROPERTY_MODIFIED: &[&str] = &[
-    "article:modified",
-    "article:modified_date",
-    "article:modified_time",
-    "article:post_modified",
-    "bt:moddate",
-    "datemodified",
-    "dc.modified",
-    "dcterms.modified",
-    "lastmodified",
-    "modified_time",
-    "modificationdate",
-    "og:article:modified_time",
-    "og:modified_time",
-    "og:updated_time",
-    "release_date",
-    "revision_date",
-    "updated_time",
-];
+/// 把短属性名在栈上转成 ASCII 小写（免每条 `<meta>` 堆分配）；超长（>48 字节）不可能是已知日期属性。
+fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 48]) -> Option<&'a str> {
+    let b = s.as_bytes();
+    if b.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(b) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..b.len()]).ok()
+}
+
+fn is_date_attribute(a: &str) -> bool {
+    matches!(
+        a,
+        "analyticsattributes.articledate"
+            | "article.created"
+            | "article_date_original"
+            | "article:post_date"
+            | "article.published"
+            | "article:published"
+            | "article:published_date"
+            | "article:published_time"
+            | "article:publicationdate"
+            | "bt:pubdate"
+            | "citation_date"
+            | "citation_publication_date"
+            | "content_create_date"
+            | "created"
+            | "cxenseparse:recs:publishtime"
+            | "date"
+            | "date_created"
+            | "date_published"
+            | "datecreated"
+            | "dateposted"
+            | "datepublished"
+            | "dc.date"
+            | "dc.created"
+            | "dc.date.created"
+            | "dc.date.issued"
+            | "dc.date.publication"
+            | "dcsext.articlefirstpublished"
+            | "dcterms.created"
+            | "dcterms.date"
+            | "dcterms.issued"
+            | "dc:created"
+            | "dc:date"
+            | "displaydate"
+            | "doc_date"
+            | "field-name-post-date"
+            | "gentime"
+            | "mediator_published_time"
+            | "meta"
+            | "og:article:published"
+            | "og:article:published_time"
+            | "og:datepublished"
+            | "og:pubdate"
+            | "og:publish_date"
+            | "og:published_time"
+            | "og:question:published_time"
+            | "og:regdate"
+            | "originalpublicationdate"
+            | "parsely-pub-date"
+            | "pdate"
+            | "ptime"
+            | "pubdate"
+            | "publishdate"
+            | "publish_date"
+            | "publish_time"
+            | "publish-date"
+            | "published-date"
+            | "published_date"
+            | "published_time"
+            | "publisheddate"
+            | "publication_date"
+            | "rbpubdate"
+            | "release_date"
+            | "rnews:datepublished"
+            | "sailthru.date"
+            | "shareaholic:article_published_time"
+            | "timestamp"
+            | "twt-published-at"
+            | "video:release_date"
+            | "vr:published_time"
+    )
+}
+
+fn is_name_modified(a: &str) -> bool {
+    matches!(
+        a,
+        "lastdate" | "lastmod" | "lastmodified" | "last-modified" | "modified" | "utime"
+    )
+}
+
+fn is_property_modified(a: &str) -> bool {
+    matches!(
+        a,
+        "article:modified"
+            | "article:modified_date"
+            | "article:modified_time"
+            | "article:post_modified"
+            | "bt:moddate"
+            | "datemodified"
+            | "dc.modified"
+            | "dcterms.modified"
+            | "lastmodified"
+            | "modified_time"
+            | "modificationdate"
+            | "og:article:modified_time"
+            | "og:modified_time"
+            | "og:updated_time"
+            | "release_date"
+            | "revision_date"
+            | "updated_time"
+    )
+}
 
 /// htmldate 的 examine_header（原始发布日期模式）。
 pub(super) fn examine_header(metas: &[NodeR<'_>], b: &Bounds) -> Option<Date> {
     let mut reserve: Option<Date> = None;
+    let mut buf = [0u8; 48];
     for node in metas {
         let Some(el) = element(node) else { continue };
         let content = el.attr("content");
@@ -151,38 +169,42 @@ pub(super) fn examine_header(metas: &[NodeR<'_>], b: &Bounds) -> Option<Date> {
         let tryf = |s: Option<&str>| s.and_then(|s| date_expr(s, b));
         let mut found = None;
         if let Some(name) = el.attr("name") {
-            let a = name.to_ascii_lowercase();
-            if a == "og:url" {
-                reserve = content.and_then(|c| url_date(c, b)).or(reserve);
-            } else if DATE_ATTRIBUTES.contains(&a.as_str()) {
-                found = tryf(content);
-            } else if NAME_MODIFIED.contains(&a.as_str()) {
-                reserve = tryf(content).or(reserve);
+            if let Some(a) = ascii_lower_stack(name, &mut buf) {
+                if a == "og:url" {
+                    reserve = content.and_then(|c| url_date(c, b)).or(reserve);
+                } else if is_date_attribute(a) {
+                    found = tryf(content);
+                } else if is_name_modified(a) {
+                    reserve = tryf(content).or(reserve);
+                }
             }
         } else if let Some(prop) = el.attr("property") {
-            let a = prop.to_ascii_lowercase();
-            if DATE_ATTRIBUTES.contains(&a.as_str()) {
-                found = tryf(content);
-            } else if PROPERTY_MODIFIED.contains(&a.as_str()) {
-                reserve = tryf(content).or(reserve);
+            if let Some(a) = ascii_lower_stack(prop, &mut buf) {
+                if is_date_attribute(a) {
+                    found = tryf(content);
+                } else if is_property_modified(a) {
+                    reserve = tryf(content).or(reserve);
+                }
             }
         } else if let Some(ip) = el.attr("itemprop") {
-            let a = ip.to_ascii_lowercase();
-            if matches!(a.as_str(), "datecreated" | "datepublished" | "pubyear") {
-                found = tryf(el.attr("datetime").or(content));
-            } else if a == "copyrightyear"
-                && let Some(y) = content.and_then(|c| c.trim().parse::<i32>().ok())
-                && let Some(d) = b.check(Date::ymd(y, 1, 1))
-            {
-                reserve = Some(d);
+            if let Some(a) = ascii_lower_stack(ip, &mut buf) {
+                if matches!(a, "datecreated" | "datepublished" | "pubyear") {
+                    found = tryf(el.attr("datetime").or(content));
+                } else if a == "copyrightyear"
+                    && let Some(y) = content.and_then(|c| c.trim().parse::<i32>().ok())
+                    && let Some(d) = b.check(Date::ymd(y, 1, 1))
+                {
+                    reserve = Some(d);
+                }
             }
         } else if el
             .attr("pubdate")
             .is_some_and(|p| p.eq_ignore_ascii_case("pubdate"))
         {
             found = tryf(content);
-        } else if let Some(he) = el.attr("http-equiv") {
-            let a = he.to_ascii_lowercase();
+        } else if let Some(he) = el.attr("http-equiv")
+            && let Some(a) = ascii_lower_stack(he, &mut buf)
+        {
             if a == "date" {
                 found = tryf(content);
             } else if a == "last-modified" {
@@ -207,18 +229,32 @@ pub(super) static JSON_PUBLISHED: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) fn json_search(scripts: &[NodeR<'_>], b: &Bounds) -> Option<Date> {
     for node in scripts {
         let Some(el) = element(node) else { continue };
-        let ty = el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
-        if ty != "application/ld+json" && ty != "application/settings+json" {
+        let ty = el.attr("type").unwrap_or("").trim();
+        if !ty.eq_ignore_ascii_case("application/ld+json")
+            && !ty.eq_ignore_ascii_case("application/settings+json")
+        {
             continue;
         }
-        let text: String = node
-            .children()
-            .filter_map(|c| c.as_text().map(str::to_string))
-            .collect();
-        if !text.contains("\"date") {
+        // 大多数 <script> 只有一个文本子节点，直接借用切片不分配
+        let first = node.first_child();
+        let single = first
+            .filter(|c| c.next_sibling().is_none())
+            .and_then(|c| c.as_text());
+        let owned;
+        let text: &str = match single {
+            Some(t) => t,
+            None => {
+                owned = node
+                    .children()
+                    .filter_map(|c| c.as_text())
+                    .collect::<String>();
+                &owned
+            }
+        };
+        if memchr::memmem::find(text.as_bytes(), b"\"date").is_none() {
             continue;
         }
-        if let Some(c) = JSON_PUBLISHED.captures(&text)
+        if let Some(c) = JSON_PUBLISHED.captures(text)
             && let Some(d) = b.check(parse_iso(&c[1], false))
         {
             return Some(d);

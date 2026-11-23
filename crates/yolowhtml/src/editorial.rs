@@ -17,12 +17,21 @@ fn tokens(node: &NodeR<'_>, wanted: &[&str]) -> bool {
 /// Exceptions are scoped to a compact attachment inside an article. Negative
 /// ancestors still win, and the renderer still applies hard visibility rules.
 pub(crate) fn attachment(node: &NodeR<'_>) -> bool {
-    let up = || std::iter::once(*node).chain(node.ancestors()).take(10);
-    // 每个元素都要查，绝大多数不在 <article> 里：先不分配地看一眼
-    if !up().any(|n| n.tag() == Some(Tag::Article)) {
+    // 每个元素都要查，绝大多数不在 <article> 里：用栈数组收集近 10 层祖先，零堆分配
+    let mut chain = [*node; 10];
+    let mut len = 1usize;
+    let mut has_article = node.tag() == Some(Tag::Article);
+    for a in node.ancestors().take(9) {
+        if a.tag() == Some(Tag::Article) {
+            has_article = true;
+        }
+        chain[len] = a;
+        len += 1;
+    }
+    if !has_article {
         return false;
     }
-    let chain: Vec<_> = up().collect();
+    let chain = &chain[..len];
     if chain.iter().any(|n| {
         tokens(
             n,
@@ -51,31 +60,52 @@ pub(crate) fn attachment(node: &NodeR<'_>) -> bool {
             if !product && !video {
                 return false;
             }
-            let nodes: Vec<_> = root.descendants().take(129).collect();
-            if nodes.len() > 128 {
-                return false;
+            let mut count = 0usize;
+            let mut chars = 0usize;
+            let mut has_desc_or_price = false;
+            let mut has_href = false;
+            let mut has_media = false;
+            let mut has_caption = false;
+            for n in root.descendants() {
+                count += 1;
+                if count > 128 {
+                    return false;
+                }
+                if let Some(t) = n.as_text() {
+                    chars += t.chars().count();
+                } else if let Some(e) = n.as_element() {
+                    if product {
+                        if !has_desc_or_price && tokens(&n, &["description", "price"]) {
+                            has_desc_or_price = true;
+                        }
+                        if !has_href && e.tag() == Tag::A && e.attr("href").is_some() {
+                            has_href = true;
+                        }
+                    } else {
+                        if !has_media
+                            && (e.tag() == Tag::Video
+                                || e.attr("data-video-id").is_some()
+                                || e.attr("data-vid").is_some())
+                        {
+                            has_media = true;
+                        }
+                        if !has_caption
+                            && (e.tag() == Tag::Figcaption
+                                || tokens(&n, &["caption", "description"]))
+                        {
+                            has_caption = true;
+                        }
+                    }
+                }
             }
-            let chars = root.text().chars().count();
             if !(20..=2400).contains(&chars) {
                 return false;
             }
             if product {
-                return nodes.iter().any(|n| tokens(n, &["description", "price"]))
-                    && nodes.iter().any(|n| {
-                        n.as_element()
-                            .is_some_and(|e| e.tag() == Tag::A && e.attr("href").is_some())
-                    });
+                has_desc_or_price && has_href
+            } else {
+                has_media && has_caption
             }
-            let media = nodes.iter().any(|n| {
-                n.tag() == Some(Tag::Video)
-                    || n.as_element().is_some_and(|e| {
-                        e.attr("data-video-id").is_some() || e.attr("data-vid").is_some()
-                    })
-            });
-            let caption = nodes.iter().any(|n| {
-                n.tag() == Some(Tag::Figcaption) || tokens(n, &["caption", "description"])
-            });
-            media && caption
         })
 }
 
@@ -147,16 +177,24 @@ pub(crate) fn quotation(node: &NodeR<'_>) -> bool {
     if !shaped {
         return false;
     }
-    let nodes: Vec<_> = node.descendants().take(129).collect();
-    if nodes.len() > 128 {
-        return false;
+    let mut count = 0usize;
+    let mut text = 0usize;
+    let mut linked = 0usize;
+    for n in node.descendants() {
+        count += 1;
+        if count > 128 {
+            return false;
+        }
+        if let Some(t) = n.as_text() {
+            text += crate::dom::count_non_whitespace(t);
+        } else if n.tag() == Some(Tag::A) {
+            for d in n.descendants() {
+                if let Some(t) = d.as_text() {
+                    linked += crate::dom::count_non_whitespace(t);
+                }
+            }
+        }
     }
-    let text = crate::dom::count_non_whitespace(&node.text());
-    let linked: usize = nodes
-        .iter()
-        .filter(|n| n.tag() == Some(Tag::A))
-        .map(|n| crate::dom::count_non_whitespace(&n.text()))
-        .sum();
     text.saturating_sub(linked) >= 120 && linked * 2 <= text
 }
 
@@ -192,15 +230,24 @@ pub(crate) fn procedural_product(node: &NodeR<'_>) -> bool {
     if node.tag() != Some(Tag::P) || !node.ancestors().any(|n| n.tag() == Some(Tag::Article)) {
         return false;
     }
-    let links: Vec<_> = node
-        .descendants()
-        .filter(|n| n.tag() == Some(Tag::A))
-        .take(2)
-        .collect();
-    if links.len() != 1 {
+    let mut link = None;
+    let mut link_count = 0usize;
+    for n in node.descendants() {
+        if n.tag() == Some(Tag::A) {
+            link = Some(n);
+            link_count += 1;
+            if link_count == 2 {
+                return false;
+            }
+        }
+    }
+    if link_count != 1 {
         return false;
     }
-    let Some(href) = links[0].as_element().and_then(|e| e.attr("href")) else {
+    let Some(href) = link
+        .and_then(|n| n.as_element())
+        .and_then(|e| e.attr("href"))
+    else {
         return false;
     };
     let path = href.split('?').next().unwrap_or_default();
@@ -211,19 +258,35 @@ pub(crate) fn procedural_product(node: &NodeR<'_>) -> bool {
         return false;
     }
     let mut previous = node.prev_sibling();
-    let mut elements = Vec::new();
+    let mut first = None;
+    let mut second = None;
     while let Some(n) = previous {
         previous = n.prev_sibling();
         if n.is_element() {
-            elements.push(n);
-        }
-        if elements.len() == 2 {
-            break;
+            if first.is_none() {
+                first = Some(n);
+            } else {
+                second = Some(n);
+                break;
+            }
         }
     }
-    elements.len() == 2
-        && elements[0].tag() == Some(Tag::P)
-        && !elements[0].descendants().any(|n| n.tag() == Some(Tag::A))
-        && elements[0].text().chars().count() >= 12
-        && matches!(elements[1].tag(), Some(Tag::H2 | Tag::H3 | Tag::H4))
+    let (Some(e0), Some(e1)) = (first, second) else {
+        return false;
+    };
+    e0.tag() == Some(Tag::P)
+        && matches!(e1.tag(), Some(Tag::H2 | Tag::H3 | Tag::H4))
+        && !e0.descendants().any(|n| n.tag() == Some(Tag::A))
+        && {
+            let mut chars = 0usize;
+            for d in e0.descendants() {
+                if let Some(t) = d.as_text() {
+                    chars += t.chars().count();
+                    if chars >= 12 {
+                        break;
+                    }
+                }
+            }
+            chars >= 12
+        }
 }

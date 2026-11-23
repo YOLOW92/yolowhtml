@@ -32,6 +32,7 @@ pub(crate) struct Renderer<'a> {
     pub base: Option<&'a Url>,
     pub skipper: &'a Skipper,
     pub whitelist: Whitelist,
+    pub mask: Option<&'a crate::content_model::NodeMask>,
     pub keep_data_images: bool,
     /// 扁平模式：处于表格单元格或排版表内部。此时 `table` 不再展开成子表，
     /// 内层表格只按普通容器把文字透传上来，避免嵌套表格被逐层重复渲染。
@@ -42,6 +43,8 @@ pub(crate) struct Renderer<'a> {
     figure_depth: Cell<usize>,
     /// 当前处于 `<figcaption>` 子树深度（图注内允许 `div` 包裹的说明文本）。
     figcaption_depth: Cell<usize>,
+    /// 当前处于掩码原子保留单元（`KEEP_WHOLE`：数据表、代码块、图注、公式等）深度。
+    whole_depth: Cell<usize>,
 }
 
 /// 列表、引用缩进的最深层数。每层都把子树的每一行再缩进一次，几百层嵌套（解析器的栈深上限
@@ -66,11 +69,13 @@ impl<'a> Renderer<'a> {
             base,
             skipper,
             whitelist: Whitelist::Off,
+            mask: None,
             keep_data_images: false,
             flat: false,
             nest: Cell::new(0),
             figure_depth: Cell::new(0),
             figcaption_depth: Cell::new(0),
+            whole_depth: Cell::new(0),
         }
     }
 
@@ -80,11 +85,13 @@ impl<'a> Renderer<'a> {
             base: self.base,
             skipper: self.skipper,
             whitelist: self.whitelist,
+            mask: self.mask,
             keep_data_images: self.keep_data_images,
             flat: true,
             nest: Cell::new(self.nest.get()),
             figure_depth: Cell::new(self.figure_depth.get()),
             figcaption_depth: Cell::new(self.figcaption_depth.get()),
+            whole_depth: Cell::new(self.whole_depth.get()),
         }
     }
 
@@ -113,8 +120,17 @@ impl<'a> Renderer<'a> {
         self.figcaption_depth.get() > 0
     }
 
+    pub(super) fn in_whole(&self) -> bool {
+        self.whole_depth.get() > 0
+    }
+
     pub(crate) fn whitelist(mut self, w: Whitelist) -> Self {
         self.whitelist = w;
+        self
+    }
+
+    pub(crate) fn mask(mut self, mask: &'a crate::content_model::NodeMask) -> Self {
+        self.mask = Some(mask);
         self
     }
 
@@ -125,6 +141,9 @@ impl<'a> Renderer<'a> {
 
     /// `node` 里直接写的行内文字能不能成为一个段落。
     fn paragraph_allowed(&self, node: &NodeR<'_>) -> bool {
+        if let Some(mask) = self.mask {
+            return self.in_whole() || mask.keep_own(node);
+        }
         allows_paragraph(node, self.skipper, self.whitelist, self.in_figcaption())
     }
 }
@@ -274,7 +293,7 @@ impl Renderer<'_> {
             if root.is_element() && self.acts_as_block(root) {
                 self.block(*root, &mut blocks);
             } else {
-                blocks.extend(self.blocks_of(*root));
+                self.blocks_into(*root, &mut blocks);
             }
         }
         if self.skipper.only_main() {
@@ -304,8 +323,50 @@ impl Renderer<'_> {
         if node.is_comment() {
             return true;
         }
+        if !node.is_element() {
+            return false;
+        }
+        if let Some(mask) = self.mask {
+            if self.math(node).is_some() {
+                return !self.in_whole() && self.acts_as_block(node) && !mask.visit(node);
+            }
+            if self.skipper.is_hard_skipped_cached(node) {
+                return true;
+            }
+            if !self.in_whole() && self.acts_as_block(node) && !mask.visit(node) {
+                return true;
+            }
+            if self.skipper.is_hard_skip_node(node) {
+                return true;
+            }
+            if self.in_whole() {
+                // `<figure>` 原子区域内仍过滤非披露按钮与严格噪声子节点（如 `.playlist`）
+                if self.in_figure() {
+                    if node.tag() == Some(Tag::Button)
+                        && !crate::extract::is_disclosure_header(node)
+                    {
+                        return true;
+                    }
+                    if !mask.visit(node) && self.skipper.skip_in_mode(node, true, usize::MAX) {
+                        return true;
+                    }
+                }
+                // 标题/段落内的行内编辑链接（如 Wikipedia 的 `<span class="mw-editsection">[edit]</span>`）照常过滤
+                if !self.acts_as_block(node)
+                    && !mask.visit(node)
+                    && self.skipper.skip_in_mode(node, false, 0)
+                {
+                    return true;
+                }
+                return false;
+            }
+            if self.acts_as_block(node) {
+                return false;
+            }
+            return !mask.visit(node) && self.skipper.skip_in_mode(node, false, 0);
+        }
         // 公式在 `<math>`、`<script>`、隐藏的 span 里，照常的跳过规则会把它删掉
-        node.is_element() && self.skipper.skip(node) && self.math(node).is_none()
+        self.skipper.skip(node) && self.math(node).is_none()
     }
 
     /// 元素按块处理还是按行内处理。未知元素（自定义元素等）看里面有没有块级内容。

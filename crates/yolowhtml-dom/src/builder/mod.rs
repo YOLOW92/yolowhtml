@@ -75,7 +75,7 @@ fn parse_inner<'s>(
     let (src, mut nuls) = normalize(html);
     let (src, cut_src) = clamp(src, limits.input);
     nuls.retain(|&at| (at as usize) < src.len());
-    let (buf, nodes, attrs, cut_buf) = {
+    let (buf, nodes, attrs, cut_buf, has_template) = {
         let mut tb = Builder::with_buffers(
             &src,
             std::mem::take(&mut scratch.buf),
@@ -89,7 +89,7 @@ fn parse_inner<'s>(
             Some((ns, name)) => fragment::run(&src, &mut tb, ns, name),
             None => tokenize(&src, &mut tb),
         }
-        (tb.buf, tb.nodes, tb.attrs, tb.truncated)
+        (tb.buf, tb.nodes, tb.attrs, tb.truncated, tb.has_template)
     };
     Html {
         src,
@@ -97,6 +97,7 @@ fn parse_inner<'s>(
         nodes,
         attrs,
         truncated: cut_raw || cut_src || cut_buf,
+        has_template,
     }
 }
 
@@ -268,6 +269,8 @@ struct Builder<'a> {
     buf_limit: usize,
     /// 有内容因为超出缓冲区上限被丢弃，见 [`Builder::owned_span`]。
     truncated: bool,
+    /// 是否出现过 `<template>` 元素。
+    has_template: bool,
 }
 
 fn formatting(tag: Tag) -> bool {
@@ -530,6 +533,7 @@ impl<'a> Builder<'a> {
             floor: 0,
             buf_limit: MAX_BUF_LEN,
             truncated: false,
+            has_template: false,
         }
     }
 
