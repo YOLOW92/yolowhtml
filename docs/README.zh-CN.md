@@ -27,6 +27,7 @@
 - **`yolowhtml-dom`（底座包 — 零拷贝 Arena HTML5 DOM 与 CSS 选择器）**：将 HTML 解析为连续内存的 `Vec<Node>` Arena 树（以 `u32` `NodeId` 索引），实现影响正文结构的 HTML5 建树规则（隐式标签、自动闭合、表格 foster parenting、SVG/MathML 外部命名空间、片段解析与 `scripting=false` 模式）、完整 HTML5 命名字符实体解码，以及 CSS 选择器引擎（`Selector::parse`、`:nth-child`、`:not`）。同时也通过 `yolowhtml::yolowhtml_dom` 直接重导出。
 - **100% 安全 Rust**：`yolowhtml` 与 `yolowhtml-dom` 均强制开启 `#![forbid(unsafe_code)]`。
 - **输入有上限**：超过 `yolowhtml_dom::MAX_INPUT_LEN`（1 GiB）的输入在字符边界截断，不会被读错；`Html::is_truncated()` 和 Coverage 的 `input_truncated` 警告会报告截断。
+- **统计块内容模型（0.1.3）**：`only_main_content` 模式下文章路径没有取到正文时，用 86 维纯 DOM 特征（文本密度、虚词密度、字符类熵、兄弟重复、最大子段分段）给每个块打分，判定用 125 棵深度 5 的对称决策树（约 11 KiB，常驻 L1 缓存），只在 WCXB dev 集上训练；抽取前先还原 React 18+ 流式 SSR 的占位块。
 - **`yolow*` 开源组件家族**：与 [`yolow64`](https://github.com/YOLOW92/yolow64)、[`yolowpdf`](https://github.com/YOLOW92/yolowpdf) 一起作为核心依赖驱动 [PageSift](https://github.com/YOLOW92/pagesift) `1.2.7+`。
 
 ## 背后的故事（Story）

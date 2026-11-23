@@ -27,6 +27,7 @@ A pure-Rust HTML5 parser (`yolowhtml-dom`) and main-content / Markdown / metadat
 - **`yolowhtml-dom` (Foundation Crate — Zero-Copy Arena HTML5 DOM & CSS Selectors)**: Parses HTML into a contiguous `Vec<Node>` arena indexed by `u32` `NodeId`, implements HTML5 tree-building rules (implicit tags, auto-closing, foster parenting, foreign SVG/MathML, fragment & `scripting=false` modes), decodes all HTML5 named entities, and evaluates CSS selectors (`Selector::parse`, `:nth-child`, `:not`). Also re-exported as `yolowhtml::yolowhtml_dom`.
 - **100% Safe Rust**: `#![forbid(unsafe_code)]` in both `yolowhtml` and `yolowhtml-dom`.
 - **Bounded Input**: Inputs larger than `yolowhtml_dom::MAX_INPUT_LEN` (1 GiB) are cut at a character boundary instead of being misread; `Html::is_truncated()` and the `input_truncated` coverage warning report it.
+- **Statistical Block Content Model (0.1.3)**: When the article path finds no main content in `only_main_content` mode, an 86-feature pure-DOM block model (text density, function-word density, character-class entropy, sibling repetition, maximum-subsequence segmentation) scores each block with 125 depth-5 oblivious trees (~11 KiB, L1-resident), trained only on the WCXB dev split; React 18+ streaming SSR slots are resolved before extraction.
 - **Part of the `yolow*` Ecosystem**: Powers [PageSift](https://github.com/YOLOW92/pagesift) `1.2.7+` alongside [`yolow64`](https://github.com/YOLOW92/yolow64) and [`yolowpdf`](https://github.com/YOLOW92/yolowpdf).
 
 ## Story
