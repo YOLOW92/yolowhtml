@@ -49,6 +49,23 @@ pub(crate) fn is_furniture(node: &NodeR<'_>, el: Element<'_>, features: u32) -> 
             .any(|a| matches!(a.tag(), Some(Tag::Figure | Tag::Figcaption)))
 }
 
+/// 严格文章模式内无条件跳过的明确评论容器（`#comments`、`#commentsContainer`、`#disqus_thread` 等）。
+/// 要求同时命中 `COMMENTS` 与 `DISCARD`、无正向词且不含 `<h1>`，避免误伤正文包装层或含首帖的讨论串外框。
+pub(crate) fn is_strict_comment_container(
+    node: &NodeR<'_>,
+    tag: Tag,
+    class_bits: u8,
+    features: u32,
+) -> bool {
+    matches!(
+        tag,
+        Tag::Div | Tag::Section | Tag::Aside | Tag::Ol | Tag::Ul
+    ) && features & crate::features::COMMENTS != 0
+        && features & crate::features::DISCARD != 0
+        && class_bits & crate::classes::POS == 0
+        && !node.descendants().any(|d| d.tag() == Some(Tag::H1))
+}
+
 /// 按当前跳过规则数子树里会输出的、不在链接里的文字（不拼 Markdown，只遍历计数）。
 /// 和渲染器的口径一致：白名单模式下，行内文字只在它所属的块级容器被允许时计入
 /// （标题、列表项、单元格总是允许）。
@@ -640,14 +657,23 @@ fn narrow_to_headline<'a>(
     if headline.parent().is_some_and(|p| p == root) {
         return root;
     }
-    let cards = card_summaries(root, skipper);
+    let comments = top_comment_containers(root, skipper);
+    let cards: Vec<_> = card_summaries(root, skipper)
+        .into_iter()
+        .filter(|(p, _)| {
+            !comments
+                .iter()
+                .any(|(cm, _)| p == cm || p.ancestors().any(|a| a == *cm))
+        })
+        .collect();
     let prose = |n: &NodeR<'_>| {
-        let cards: usize = cards
+        let excluded: usize = cards
             .iter()
+            .chain(comments.iter())
             .filter(|(p, _)| p == n || p.ancestors().any(|a| a == *n))
             .map(|(_, c)| c)
             .sum();
-        skipper.content_chars(n).saturating_sub(cards)
+        skipper.content_chars(n).saturating_sub(excluded)
     };
     let total = prose(&root);
     for a in headline.ancestors() {
@@ -694,11 +720,46 @@ pub(crate) fn card_chars(root: NodeR<'_>, skipper: &Skipper) -> usize {
     card_summaries(root, skipper).iter().map(|(_, c)| c).sum()
 }
 
-/// 新闻卡片的摘要：以省略号结尾的短段落，旁边（往上 [`CARD_DEPTH`] 层以内）有指向别处的链接
-/// （卡片的标题或图片）。CMS 自动截出来的摘要都是这样，正文段落很少以省略号结尾。
+/// 子树内顶层评论容器（避免把嵌套的子评论重复扣减），供 [`narrow_to_headline`] 排除。
+fn top_comment_containers<'a>(root: NodeR<'a>, skipper: &Skipper) -> Vec<(NodeR<'a>, usize)> {
+    let mut out = Vec::new();
+    crate::dates::walk(root, |n| {
+        if *n == root {
+            return true;
+        }
+        if skipper.skip(n) {
+            return false;
+        }
+        if matches!(
+            n.tag(),
+            Some(Tag::Div | Tag::Section | Tag::Aside | Tag::Ol | Tag::Ul)
+        ) && skipper.is_comments(n)
+            && skipper.features(n) & crate::features::DISCARD != 0
+            && skipper.features(n) & crate::features::ANY_TIER == 0
+            && !n.descendants().any(|d| d.tag() == Some(Tag::H1))
+        {
+            let c = skipper.content_chars(n);
+            if c > 0 {
+                out.push((*n, c));
+            }
+            return false;
+        }
+        true
+    });
+    out
+}
+
+/// 新闻卡片的摘要：以省略号结尾的短段落/摘要跨度，旁边（往上 [`CARD_DEPTH`] 层以内）有指向别处的链接
+/// （卡片的标题或图片）。CMS 自动截出来的摘要都是这样（常见 `<p>` 或列表项中的 `<span>`），正文段落很少以省略号结尾。
 fn card_summaries<'a>(root: NodeR<'a>, skipper: &Skipper) -> Vec<(NodeR<'a>, usize)> {
     root.descendants()
-        .filter(|n| n.tag() == Some(Tag::P))
+        .filter(|n| {
+            matches!(n.tag(), Some(Tag::P | Tag::Span))
+                && !(n.tag() == Some(Tag::Span)
+                    && n.ancestors()
+                        .take_while(|a| *a != root)
+                        .any(|a| matches!(a.tag(), Some(Tag::P | Tag::Span))))
+        })
         .filter_map(|p| {
             let chars = skipper.content_chars(&p);
             if chars == 0 || chars > CARD_SUMMARY_MAX_CHARS {

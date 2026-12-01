@@ -72,6 +72,7 @@ impl<'a> Builder<'a> {
             return;
         }
         self.detach(self.body);
+        self.body = crate::dom::NONE;
         self.pop_to(1);
         self.insert_frameset(name);
     }

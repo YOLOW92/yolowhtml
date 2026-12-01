@@ -3,10 +3,15 @@
 //! （Lipton et al. ECML-PKDD 2014）、DOM-LCA 调制 Viterbi 解码（Vogels et al. WSDM 2018）
 //! 以及 DOM 结构一致性掩码层。
 
+mod blocks;
 pub(crate) mod decode;
 pub(crate) mod features;
 mod lex;
+mod lex_dict;
+mod stage2;
 mod structure;
+#[cfg(test)]
+mod tests;
 mod weights;
 
 use yolowhtml_dom::{Html, NodeId, Tag};
@@ -16,8 +21,9 @@ use crate::extract::{Skipper, is_disclosure_header};
 
 use decode::{bayes_f1_threshold, viterbi_dom_lca};
 use features::{
-    PageContext, SB_CODE, SB_ELLIPSIS_P, SB_HAS_LINK, SB_HEADING, SB_P_TAG, SB_SEC_COMMENTS,
-    SB_TABLE, SB_TITLE_HEADING, ScoredBlock, extract_and_score_blocks,
+    PageContext, SB_CHROME_LANDMARK, SB_CODE, SB_DEFAULT_SKIP, SB_ELLIPSIS_P, SB_HAS_LINK,
+    SB_HEADING, SB_P_TAG, SB_SEC_COMMENTS, SB_TABLE, SB_TITLE_HEADING, ScoredBlock,
+    extract_and_score_blocks,
 };
 use weights::{BAYES_SCALE, VITERBI_LAM0, VITERBI_LAM1};
 
@@ -89,7 +95,7 @@ pub(crate) fn select_mask<'a>(
     skipper: &Skipper,
     ctx: &PageContext<'a>,
 ) -> Option<NodeMask> {
-    let blocks = extract_and_score_blocks(dom, skipper, ctx);
+    let mut blocks = extract_and_score_blocks(dom, skipper, ctx);
     let n = blocks.len();
     if n < MIN_MODEL_BLOCKS {
         return None;
@@ -101,7 +107,12 @@ pub(crate) fn select_mask<'a>(
         return None;
     }
 
+    // 第二阶段：双向 RTS Tree-LCA 指数平滑 + Empirical Bayes 容器/模板池化 + 深度 4 对称树残差精修
+    stage2::refine(&mut blocks);
+
     let mut max_post = 0.0f32;
+    let mut max_non_chrome = 0.0f32;
+    let mut has_non_chrome = false;
     let mut has_table = false;
     let mut has_code = false;
     let mut has_sec_comm = false;
@@ -110,17 +121,47 @@ pub(crate) fn select_mask<'a>(
         if b.post > max_post {
             max_post = b.post;
         }
+        if b.flags & SB_CHROME_LANDMARK == 0 {
+            has_non_chrome = true;
+            if b.post > max_non_chrome {
+                max_non_chrome = b.post;
+            }
+        }
         has_table |= b.flags & SB_TABLE != 0;
         has_code |= b.flags & SB_CODE != 0;
         has_sec_comm |= b.flags & SB_SEC_COMMENTS != 0;
         has_ellipsis_p |= b.flags & SB_ELLIPSIS_P != 0;
     }
-    if max_post < MIN_MAX_POSTERIOR {
+    let effective_max = if has_non_chrome {
+        max_non_chrome
+    } else {
+        max_post
+    };
+    if effective_max < MIN_MAX_POSTERIOR {
         return None;
     }
 
     let tau = bayes_f1_threshold(&blocks, BAYES_SCALE);
     let mut kept = viterbi_dom_lca(&blocks, tau, VITERBI_LAM0, VITERBI_LAM1);
+
+    // 显式 HTML5 框架地标（`<nav>`/`<aside>`/`<footer>` 且已被 `landmark_is_content` 排除为默认跳过）
+    // 在 145 万跨语料块上正文率不足 1%：当外部正文已存在（>= 15 词）时，过滤低置信地标噪声（如年龄门页脚版权块）。
+    {
+        const CHROME_SKIP: u16 = SB_CHROME_LANDMARK | SB_DEFAULT_SKIP;
+        let outside_words: u32 = blocks
+            .iter()
+            .enumerate()
+            .filter(|&(i, b)| kept[i] && (b.flags & CHROME_SKIP) != CHROME_SKIP)
+            .map(|(_, b)| b.words)
+            .sum();
+        if outside_words >= 15 {
+            for (i, b) in blocks.iter().enumerate() {
+                if (b.flags & CHROME_SKIP) == CHROME_SKIP && b.post < 0.75 {
+                    kept[i] = false;
+                }
+            }
+        }
+    }
 
     // 显式 `<section class="comments">` / `<section id="comments">` 外已有成段正文时，
     // 评论节不并入正文（与 `coverage` 的 `comments_omitted` 语义一致，不误伤 `div`/`article` 论坛楼层）。
@@ -187,29 +228,54 @@ pub(crate) fn select_mask<'a>(
     Some(mask)
 }
 
+/// 提取节点前 `max_chars` 个小写字母数字字符用于导语去重，避免在超长 `<p>` 上分配数十 KB 字符串。
+fn norm_alnum_capped(node: NodeR<'_>, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(256));
+    let mut count = 0usize;
+    for d in node.descendants() {
+        let Some(t) = d.as_text() else { continue };
+        for c in t.chars() {
+            if c.is_alphanumeric() {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                    count += 1;
+                    if count >= max_chars {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 丢弃截断导语摘要（以 `...`/`…` 结尾且正文里已存在完整对应段落的冗余 `<p>`）。
+///
+/// 按唯一 `owner` 节点 O(1) 位图去重：含大量 `<br>` 的单个长 `<p>` 只归一化一次，
+/// 且命中重复时一并清除共享该 `owner` 的全部块，杜绝 $O(K^2 L)$ 退化、自匹配与 `<br>` 残留。
 fn drop_duplicate_teasers(dom: &Html<'_>, blocks: &[ScoredBlock], kept: &mut [bool]) {
-    let norm = |node: NodeR<'_>| -> String {
-        node.text()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let mut teasers: Vec<usize> = Vec::new();
-    let mut full_keys: Vec<(usize, String)> = Vec::new();
+    const MAX_NORM_CHARS: usize = 1024;
+    const SEEN_FULL: u8 = 1 << 0;
+    const SEEN_TEASER: u8 = 1 << 1;
+
+    let mut seen = vec![0u8; dom.len()];
+    let mut teasers: Vec<NodeId> = Vec::new();
+    let mut full_keys: Vec<(NodeId, String)> = Vec::new();
     for (i, b) in blocks.iter().enumerate() {
         if !kept[i] || b.flags & SB_P_TAG == 0 || b.words < 12 {
             continue;
         }
+        let oi = b.owner.index();
         if b.flags & SB_ELLIPSIS_P != 0 {
-            if b.words <= 260 {
-                teasers.push(i);
+            if b.words <= 260 && seen[oi] & SEEN_TEASER == 0 {
+                seen[oi] |= SEEN_TEASER;
+                teasers.push(b.owner);
             }
-        } else {
-            let k = norm(dom.get(b.owner));
+        } else if seen[oi] & SEEN_FULL == 0 {
+            seen[oi] |= SEEN_FULL;
+            let k = norm_alnum_capped(dom.get(b.owner), MAX_NORM_CHARS);
             if k.len() >= 60 {
-                full_keys.push((i, k));
+                full_keys.push((b.owner, k));
             }
         }
     }
@@ -220,9 +286,9 @@ fn drop_duplicate_teasers(dom: &Html<'_>, blocks: &[ScoredBlock], kept: &mut [bo
         .iter()
         .enumerate()
         .any(|(i, b)| kept[i] && b.flags & SB_TITLE_HEADING != 0);
-    for ti in teasers {
-        let t_node = dom.get(blocks[ti].owner);
-        let tk = norm(t_node);
+    for t_owner in teasers {
+        let t_node = dom.get(t_owner);
+        let tk = norm_alnum_capped(t_node, MAX_NORM_CHARS);
         let Some((t_cut, _)) = tk.char_indices().nth(60) else {
             continue;
         };
@@ -231,15 +297,12 @@ fn drop_duplicate_teasers(dom: &Html<'_>, blocks: &[ScoredBlock], kept: &mut [bo
             .ancestors()
             .find(|a| a.tag() == Some(Tag::Article))
             .map(|a| a.id());
-        let duplicated = full_keys.iter().any(|(fi, fk)| {
-            if *fi == ti {
+        let duplicated = full_keys.iter().any(|(f_owner, fk)| {
+            if *f_owner == t_owner {
                 return false;
             }
             if let Some(aid) = t_art
-                && dom
-                    .get(blocks[*fi].owner)
-                    .ancestors()
-                    .any(|a| a.id() == aid)
+                && dom.get(*f_owner).ancestors().any(|a| a.id() == aid)
             {
                 return false;
             }
@@ -250,7 +313,12 @@ fn drop_duplicate_teasers(dom: &Html<'_>, blocks: &[ScoredBlock], kept: &mut [bo
             tk.contains(f_prefix) || fk.contains(t_prefix)
         });
         if duplicated {
-            kept[ti] = false;
+            // 清除共享该 `t_owner` 的全部块（含 `<br>` 切分出的全部子块），避免 `KEEP_OWN` 残留整段导语
+            for (bi, b) in blocks.iter().enumerate() {
+                if b.owner == t_owner {
+                    kept[bi] = false;
+                }
+            }
             // 若该导语 `<article>` 内含与页面 `<title>` 匹配的主标题且正文里无主标题，保全该标题
             if !has_other_title_h && let Some(aid) = t_art {
                 for (hi, hb) in blocks.iter().enumerate() {
@@ -361,9 +429,12 @@ fn drop_ellipsis_card_rails(dom: &Html<'_>, blocks: &[ScoredBlock], kept: &mut [
     }
 }
 
-/// 判定 `table` 是否为数据表（至少 2 行且至少一行有 ≥2 个 `td`/`th`）。
+/// 判定 `table` 是否为数据表（至少 2 行且至少一行有 ≥2 个 `td`/`th`；迭代遍历，免疫深层嵌套）。
 fn is_data_table(table: NodeR<'_>) -> bool {
-    fn scan(node: NodeR<'_>, rows: &mut usize, max_cols: &mut usize) {
+    let mut rows = 0usize;
+    let mut max_cols = 0usize;
+    let mut stack = vec![table];
+    while let Some(node) = stack.pop() {
         for c in node.children() {
             match c.tag() {
                 Some(Tag::Tr) => {
@@ -372,29 +443,20 @@ fn is_data_table(table: NodeR<'_>) -> bool {
                         .filter(|td| matches!(td.tag(), Some(Tag::Td | Tag::Th)))
                         .count();
                     if cols > 0 {
-                        *rows += 1;
-                        if cols > *max_cols {
-                            *max_cols = cols;
+                        rows += 1;
+                        if cols > max_cols {
+                            max_cols = cols;
                         }
-                        if *rows >= 2 && *max_cols >= 2 {
-                            return;
+                        if rows >= 2 && max_cols >= 2 {
+                            return true;
                         }
                     }
                 }
-                Some(Tag::Table) => {}
-                Some(_) => {
-                    scan(c, rows, max_cols);
-                    if *rows >= 2 && *max_cols >= 2 {
-                        return;
-                    }
-                }
-                None => {}
+                Some(Tag::Table) | None => {}
+                Some(_) => stack.push(c),
             }
         }
     }
-    let mut rows = 0usize;
-    let mut max_cols = 0usize;
-    scan(table, &mut rows, &mut max_cols);
     rows >= 2 && max_cols >= 2
 }
 
@@ -521,137 +583,174 @@ fn is_compact_embed_quote(node: &NodeR<'_>, el: yolowhtml_dom::Element<'_>) -> b
         })
 }
 
-/// 仅在已包含保留正文的活跃容器内保全结构化正文元素，不进入未选中的导航/侧栏/页脚/推荐区。
+/// 仅在已包含保留正文的活跃容器内保全结构化正文元素，不进入未选中的导航/侧栏/页脚/推荐区（显式栈迭代遍历）。
 fn rescue_structured_media(
-    node: NodeR<'_>,
+    root: NodeR<'_>,
     body_id: NodeId,
     skipper: &Skipper,
     strict_limit: usize,
     mask: &mut NodeMask,
 ) {
-    if !mask.visit(&node) || mask.keep_whole(&node) {
-        return;
-    }
     let has_math = skipper.has_math();
-    let is_semantic_body = matches!(
-        node.tag(),
-        Some(Tag::Article | Tag::Main | Tag::Section | Tag::Figure)
-    );
-    let in_body_root = node.id() == body_id;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root);
 
-    for c in node.children() {
-        let Some(el) = c.as_element() else { continue };
-        let tag = el.tag();
-
-        // 1. `<figure>`（含无图注图片与文章尾部图注）
-        if tag == Tag::Figure {
-            if !skipper.skip_in_mode(&c, true, strict_limit)
-                && (mask.visit(&c)
-                    || is_semantic_body
-                    || (!in_body_root && has_any_kept_sibling(node, c, mask)))
-            {
-                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            }
+    while let Some(node) = stack.pop() {
+        if !mask.visit(&node) || mask.keep_whole(&node) {
             continue;
         }
-
-        // 2. 结构标题（h1–h6 及 cms_subheadline）：仅当紧邻后续兄弟为已保留正文时保全
-        let is_h_tag = matches!(
-            tag,
-            Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
+        let is_semantic_body = matches!(
+            node.tag(),
+            Some(Tag::Article | Tag::Main | Tag::Section | Tag::Figure)
         );
-        if !mask.visit(&c)
-            && (is_h_tag || crate::dom::is_heading(&c))
-            && !skipper.skip_in_mode(&c, true, strict_limit)
-            && has_adjacent_kept_following(c, mask)
-        {
-            let txt = c.text();
-            if !txt.trim().is_empty() && !lex::is_noise_heading_text(&txt) {
+        let in_body_root = node.id() == body_id;
+
+        // 预扫一次兄弟掩码区间，将子循环内的 O(deg²) 兄弟检查降为 O(deg)（Wikipedia 等宽容器收益显著）
+        let mut first_kept = usize::MAX;
+        let mut last_kept = 0usize;
+        let mut kept_cnt = 0usize;
+        if !in_body_root {
+            for (idx, sib) in node.children().enumerate() {
+                if sib.is_element() && mask.visit(&sib) {
+                    if first_kept == usize::MAX {
+                        first_kept = idx;
+                    }
+                    last_kept = idx;
+                    kept_cnt += 1;
+                }
+            }
+        }
+
+        let base_len = stack.len();
+        for (idx, c) in node.children().enumerate() {
+            let Some(el) = c.as_element() else { continue };
+            let tag = el.tag();
+            let visited = mask.visit(&c);
+
+            // 1. `<figure>`（含无图注图片与文章尾部图注）
+            if tag == Tag::Figure {
+                let has_other_kept = kept_cnt > usize::from(visited);
+                if (visited || is_semantic_body || (!in_body_root && has_other_kept))
+                    && !skipper.skip_in_mode(&c, true, strict_limit)
+                {
+                    mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                }
+                continue;
+            }
+
+            // 2. 结构标题（h1–h6 及 cms_subheadline）：仅当紧邻后续兄弟为已保留正文时保全
+            let is_h_tag = matches!(
+                tag,
+                Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
+            );
+            if !visited
+                && (is_h_tag || (el.has_attrs() && crate::dom::is_heading(&c)))
+                && has_adjacent_kept_following(c, mask)
+                && !skipper.skip_in_mode(&c, true, strict_limit)
+            {
+                let txt = c.text();
+                if !txt.trim().is_empty() && !lex::is_noise_heading_text(&txt) {
+                    mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                    continue;
+                }
+            }
+
+            // 2b. `<article>` 内部直接 `<header>` 中的主标题
+            if tag == Tag::Header
+                && node.tag() == Some(Tag::Article)
+                && !visited
+                && has_adjacent_kept_following(c, mask)
+                && !skipper.skip_in_mode(&c, false, 0)
+            {
+                for hc in c.children() {
+                    if matches!(
+                        hc.tag(),
+                        Some(Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6)
+                    ) && !skipper.skip_in_mode(&hc, true, strict_limit)
+                    {
+                        let txt = hc.text();
+                        if !txt.trim().is_empty() && !lex::is_noise_heading_text(&txt) {
+                            mask.mark_and_propagate(hc, KEEP_WHOLE, body_id);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 3. 经 `landmark_is_content` 明确认定为正文的 `<aside>`
+            if tag == Tag::Aside && !visited && !skipper.skip_in_mode(&c, false, 0) {
                 mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
                 continue;
             }
-        }
 
-        // 2b. `<article>` 内部直接 `<header>` 中的主标题
-        if tag == Tag::Header
-            && node.tag() == Some(Tag::Article)
-            && !mask.visit(&c)
-            && !skipper.skip_in_mode(&c, false, 0)
-            && has_adjacent_kept_following(c, mask)
-        {
-            for hc in c.children() {
-                if matches!(
-                    hc.tag(),
-                    Some(Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6)
-                ) && !skipper.skip_in_mode(&hc, true, strict_limit)
-                {
-                    let txt = hc.text();
-                    if !txt.trim().is_empty() && !lex::is_noise_heading_text(&txt) {
-                        mask.mark_and_propagate(hc, KEEP_WHOLE, body_id);
-                    }
+            // 4. 正文区内的作者署名列表
+            if !visited
+                && !in_body_root
+                && el.has_attrs()
+                && crate::classes::is_author_list(el)
+                && !skipper.is_hard_skip_node(&c)
+            {
+                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                continue;
+            }
+
+            // 5. 紧致编辑引文包装器（如 `social-media-embed` 包裹的目击者引用）
+            if !visited && !in_body_root && el.has_attrs() && is_compact_embed_quote(&c, el) {
+                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                continue;
+            }
+
+            // 6. 手风琴/FAQ 披露标题按钮
+            if tag == Tag::Button && is_disclosure_header(&c) {
+                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                continue;
+            }
+
+            // 7. 公式节点
+            if has_math && crate::math::math_of(&c).is_some() {
+                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                continue;
+            }
+
+            // 8. 独立无字正文图片容器（先判廉价的标签/可见字数/图数条件，再调用昂贵的 skip_in_mode）
+            if !visited
+                && !in_body_root
+                && (tag == Tag::Img
+                    || (skipper.visible_chars(&c) == 0 && skipper.link_stats(&c).2 > 0))
+                && (is_semantic_body || (idx > first_kept && idx < last_kept))
+                && !skipper.skip_in_mode(&c, true, strict_limit)
+            {
+                mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                continue;
+            }
+
+            // 9. 严格夹在已保留正文上下兄弟之间的相册缩略图网格 / `<main>` 内分类目录列表
+            // （与 `extract.rs` 的缩略图卡片与主区目录口径一致，排除 `NEG`/`DISCARD`/`COMMENTS` 与软跳过菜单）。
+            if !visited
+                && !in_body_root
+                && matches!(tag, Tag::Ul | Tag::Ol)
+                && idx > first_kept
+                && idx < last_kept
+                && skipper.class_bits(&c) & crate::classes::NEG == 0
+                && skipper.features(&c) & (crate::features::DISCARD | crate::features::COMMENTS)
+                    == 0
+                && !skipper.skip_in_mode(&c, false, 0)
+            {
+                let (_, _, links) = skipper.stats(&c);
+                let (_, _, imgs) = skipper.link_stats(&c);
+                let is_thumb_grid = links >= 3 && imgs >= 3 && imgs * 2 >= links;
+                if node.tag() == Some(Tag::Main) || is_thumb_grid {
+                    mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
+                    continue;
                 }
             }
-            continue;
-        }
 
-        // 3. 经 `landmark_is_content` 明确认定为正文的 `<aside>`
-        if tag == Tag::Aside && !mask.visit(&c) && !skipper.skip_in_mode(&c, false, 0) {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
+            if visited {
+                stack.push(c);
+            }
         }
-
-        // 4. 正文区内的作者署名列表
-        if !mask.visit(&c)
-            && !in_body_root
-            && crate::classes::is_author_list(el)
-            && !skipper.is_hard_skip_node(&c)
-        {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
-        }
-
-        // 5. 紧致编辑引文包装器（如 `social-media-embed` 包裹的目击者引用）
-        if !mask.visit(&c) && !in_body_root && is_compact_embed_quote(&c, el) {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
-        }
-
-        // 6. 手风琴/FAQ 披露标题按钮
-        if tag == Tag::Button && is_disclosure_header(&c) {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
-        }
-
-        // 7. 公式节点
-        if has_math && crate::math::math_of(&c).is_some() {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
-        }
-
-        // 8. 独立无字正文图片容器
-        if !mask.visit(&c)
-            && !in_body_root
-            && !skipper.skip_in_mode(&c, true, strict_limit)
-            && ((tag == Tag::Img
-                && (is_semantic_body || has_kept_surrounding_siblings(node, c, mask)))
-                || (skipper.visible_chars(&c) == 0
-                    && skipper.link_stats(&c).2 > 0
-                    && (is_semantic_body || has_kept_surrounding_siblings(node, c, mask))))
-        {
-            mask.mark_and_propagate(c, KEEP_WHOLE, body_id);
-            continue;
-        }
-
-        if mask.visit(&c) {
-            rescue_structured_media(c, body_id, skipper, strict_limit, mask);
-        }
+        stack[base_len..].reverse();
     }
-}
-
-fn has_any_kept_sibling(parent: NodeR<'_>, child: NodeR<'_>, mask: &NodeMask) -> bool {
-    parent
-        .children()
-        .any(|sib| sib.id() != child.id() && sib.is_element() && mask.visit(&sib))
 }
 
 fn has_adjacent_kept_following(child: NodeR<'_>, mask: &NodeMask) -> bool {
@@ -676,25 +775,4 @@ fn has_adjacent_kept_following(child: NodeR<'_>, mask: &NodeMask) -> bool {
         next = sib.next_sibling();
     }
     false
-}
-
-fn has_kept_surrounding_siblings(parent: NodeR<'_>, child: NodeR<'_>, mask: &NodeMask) -> bool {
-    let mut seen = false;
-    let mut before = false;
-    let mut after = false;
-    for sib in parent.children() {
-        if sib.id() == child.id() {
-            seen = true;
-            continue;
-        }
-        if sib.is_element() && mask.visit(&sib) {
-            if seen {
-                after = true;
-                break;
-            } else {
-                before = true;
-            }
-        }
-    }
-    before && after
 }

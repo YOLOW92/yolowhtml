@@ -14,6 +14,25 @@ impl Renderer<'_> {
             .any(|a| a.tag().is_some_and(|t| same.contains(&t)));
         if nested {
             self.inline_children_into(node, out);
+        } else if let Some(first) = node.first_child()
+            && first.next_sibling().is_none()
+            && let Some(t) = first.as_text()
+            && escape::is_clean_md_ascii(t.as_bytes())
+        {
+            let trimmed = t.trim_matches(' ');
+            if trimmed.is_empty() {
+                out.push_str(t);
+            } else {
+                if t.starts_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(marker);
+                out.push_str(trimmed);
+                out.push_str(marker);
+                if t.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
         } else {
             let inner = self.inline_children(node);
             push_wrapped(&inner, marker, out);
@@ -64,9 +83,7 @@ impl Renderer<'_> {
             Tag::Del | Tag::S | Tag::Strike => {
                 self.emphasis(node, &[Tag::Del, Tag::S, Tag::Strike], "~~", out)
             }
-            Tag::Code | Tag::Kbd | Tag::Samp | Tag::Tt => {
-                push_inline_code(&collapse_whitespace(&raw_text(&node)), out)
-            }
+            Tag::Code | Tag::Kbd | Tag::Samp | Tag::Tt => self.push_code_node(&node, out),
             Tag::A => self.push_link(node, el, out),
             // `<q>` 的引号由呈现层加（HTML 标准 §15.3.4 的 `quotes`），作者不写；去掉标签时补上。
             // 外层用双引号、里层用单引号，和英文默认的引号层级一致
@@ -91,9 +108,8 @@ impl Renderer<'_> {
     }
 
     pub(super) fn push_link(&self, node: NodeR<'_>, el: Element<'_>, out: &mut String) {
-        let inner = self.inline_children(node);
         let Some(href) = el.attr("href").map(str::trim) else {
-            out.push_str(&inner);
+            self.inline_children_into(node, out);
             return;
         };
         if href.is_empty()
@@ -102,9 +118,34 @@ impl Renderer<'_> {
                 .get(..11)
                 .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
         {
-            out.push_str(&inner);
+            self.inline_children_into(node, out);
             return;
         }
+        // 绝大多数正文链接是单文本节点（如 Wikipedia 词条链接 `<a href="...">Word</a>`）：
+        // 干净 ASCII 时零堆分配直写 `out`。
+        if let Some(first) = node.first_child()
+            && first.next_sibling().is_none()
+            && let Some(t) = first.as_text()
+            && is_clean_md_ascii(t.as_bytes())
+        {
+            let trimmed = t.trim_matches(' ');
+            if trimmed.is_empty() {
+                return;
+            }
+            if t.starts_with(' ') {
+                out.push(' ');
+            }
+            out.push('[');
+            out.push_str(trimmed);
+            out.push_str("](");
+            self.push_resolved(href, out);
+            out.push(')');
+            if t.ends_with(' ') {
+                out.push(' ');
+            }
+            return;
+        }
+        let inner = self.inline_children(node);
         if inner.split_whitespace().next().is_none() {
             return;
         }
@@ -172,26 +213,113 @@ impl Renderer<'_> {
         out.push(')');
     }
 
-    fn push_resolved(&self, href: &str, out: &mut String) {
-        let resolved = match self.base {
-            Some(base) => base.join(href).map(|u| u.to_string()).ok(),
-            None => Url::parse(href).map(|u| u.to_string()).ok(),
-        };
-        let s = resolved.as_deref().unwrap_or(href);
-        if !s
-            .as_bytes()
-            .iter()
-            .any(|&b| matches!(b, b' ' | b'(' | b')'))
+    /// 行内代码节点单次写进临时缓冲：多数 `<code>` 只有单个 ASCII 文本子节点，免两次 String 分配。
+    fn push_code_node(&self, node: &NodeR<'_>, out: &mut String) {
+        if let Some(first) = node.first_child()
+            && first.next_sibling().is_none()
+            && let Some(t) = first.as_text()
+            && t.is_ascii()
         {
-            out.push_str(s);
-            return;
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let simple_ws = !trimmed
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+                && !trimmed.contains("  ");
+            if simple_ws {
+                push_inline_code(trimmed, out);
+                return;
+            }
         }
-        for c in s.chars() {
-            match c {
-                ' ' => out.push_str("%20"),
-                '(' => out.push_str("%28"),
-                ')' => out.push_str("%29"),
-                _ => out.push(c),
+        push_inline_code(&collapse_whitespace(&raw_text(node)), out);
+    }
+
+    fn push_resolved(&self, href: &str, out: &mut String) {
+        let write_escaped = |s: &str, out: &mut String| {
+            if !s
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, b' ' | b'(' | b')'))
+            {
+                out.push_str(s);
+                return;
+            }
+            for c in s.chars() {
+                match c {
+                    ' ' => out.push_str("%20"),
+                    '(' => out.push_str("%28"),
+                    ')' => out.push_str("%29"),
+                    _ => out.push(c),
+                }
+            }
+        };
+        match self.base {
+            None => {
+                // 无 scheme 的相对路径（`/`、`./` 或 `/` 先于 `:`）`Url::parse` 必然失败，直接跳过解析。
+                let has_scheme = href
+                    .as_bytes()
+                    .iter()
+                    .take_while(|&&b| !matches!(b, b'/' | b'?' | b'#'))
+                    .any(|&b| b == b':');
+                if !has_scheme {
+                    write_escaped(href, out);
+                    return;
+                }
+                match Url::parse(href) {
+                    Ok(u) => write_escaped(u.as_str(), out),
+                    Err(_) => write_escaped(href, out),
+                }
+            }
+            Some(base) => {
+                // 常见干净根相对路径 `/path`（无 `//`、`/.`、`%`（防 `%2e` 路径归一化分歧）、`'`（防 WHATWG query 编码分歧））：
+                // 直接拼 origin，免 `Url::join` 与堆分配。
+                if href.starts_with('/')
+                    && !href.starts_with("//")
+                    && matches!(base.scheme(), "http" | "https")
+                    && base.username().is_empty()
+                    && base.password().is_none()
+                    && let Some(host) = base.host_str()
+                    && !href.contains("/.")
+                    && href.as_bytes().iter().all(|&b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(
+                                b,
+                                b'/' | b'-'
+                                    | b'_'
+                                    | b'.'
+                                    | b'~'
+                                    | b':'
+                                    | b'@'
+                                    | b'!'
+                                    | b'$'
+                                    | b'&'
+                                    | b'*'
+                                    | b'+'
+                                    | b','
+                                    | b';'
+                                    | b'='
+                                    | b'?'
+                                    | b'#'
+                            )
+                    })
+                {
+                    out.push_str(base.scheme());
+                    out.push_str("://");
+                    out.push_str(host);
+                    if let Some(port) = base.port() {
+                        use std::fmt::Write;
+                        let _ = write!(out, ":{port}");
+                    }
+                    out.push_str(href);
+                    return;
+                }
+                match base.join(href) {
+                    Ok(u) => write_escaped(u.as_str(), out),
+                    Err(_) => write_escaped(href, out),
+                }
             }
         }
     }
@@ -321,7 +449,35 @@ pub(super) fn single_line(s: &str) -> String {
 }
 
 pub(super) fn push_single_line(s: &str, out: &mut String) {
-    for (i, w) in s.split_whitespace().enumerate() {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // 绝大多数文本节点已经过 `push_text` 折叠成单空格：无控制空白且无双空格时一次 memcpy 写完。
+    if trimmed.is_ascii() {
+        let b = trimmed.as_bytes();
+        let mut prev_sp = false;
+        let mut clean = true;
+        for &c in b {
+            if c == b' ' {
+                if prev_sp {
+                    clean = false;
+                    break;
+                }
+                prev_sp = true;
+            } else if c < b' ' {
+                clean = false;
+                break;
+            } else {
+                prev_sp = false;
+            }
+        }
+        if clean {
+            out.push_str(trimmed);
+            return;
+        }
+    }
+    for (i, w) in trimmed.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }

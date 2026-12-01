@@ -102,9 +102,40 @@ pub(super) struct Numeric<'t> {
     pub(super) simple: Vec<&'t str>,
 }
 
-/// 从 `i` 起第一个 ASCII 数字的位置（没有时是 `b.len()`）。页面文字绝大部分不是数字：
-/// 一次看 8 个字节（SWAR），字节 x 是数字当且仅当 x ^ b'0' < 10；整块都不是数字就跳过。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn next_digit_avx2(b: &[u8], mut i: usize) -> usize {
+    use std::arch::x86_64::*;
+
+    // `c in b'0'..=b'9'` (48..=57) <=> `(c.wrapping_add(80) as i8) < -118`（32 字节仅 2 条 SIMD 指令）
+    let bias = _mm256_set1_epi8(80);
+    let upper = _mm256_set1_epi8(-118);
+    while i + 32 <= b.len() {
+        // SAFETY: `i + 32 <= b.len()`.
+        let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>()) };
+        let is_dig = _mm256_cmpgt_epi8(upper, _mm256_add_epi8(v, bias));
+        let m = _mm256_movemask_epi8(is_dig) as u32;
+        if m != 0 {
+            return i + m.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    i
+}
+
+/// 从 `i` 起第一个 ASCII 数字的位置（没有时是 `b.len()`）。
+/// x86_64 AVX2 下 32 字节并行扫描，其余走 8 字节 SWAR 路径。
 fn next_digit(b: &[u8], mut i: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if b.len().saturating_sub(i) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime feature check confirmed AVX2 support.
+            i = unsafe { next_digit_avx2(b, i) };
+            if i < b.len() && b[i].is_ascii_digit() {
+                return i;
+            }
+        }
+    }
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
     while i + 8 <= b.len() {

@@ -588,3 +588,58 @@ fn arxiv_abstract_strips_labstabs_and_endorsers() {
     );
     assert!(!md.contains("Bookmark"), "strips bookmarks: {md}");
 }
+
+#[test]
+fn url_resolution_matches_whatwg_on_percent_dot_and_quote_queries() {
+    let html = r#"<article><p>
+        <a href="/a/%2e%2e/b">Dot</a>
+        <a href="/search?q='hello'">Quote</a>
+        <a href="/clean/path?x=1#top">Clean</a>
+    </p></article>"#;
+    let m = process(html, &opts("https://example.com/dir/page")).markdown;
+    assert!(m.contains("[Dot](https://example.com/b)"), "{m}");
+    assert!(
+        m.contains("[Quote](https://example.com/search?q=%27hello%27)"),
+        "{m}"
+    );
+    assert!(
+        m.contains("[Clean](https://example.com/clean/path?x=1#top)"),
+        "{m}"
+    );
+}
+
+#[test]
+fn table_cells_join_breaks_without_leading_trailing_or_double_spaces() {
+    let html = r#"<table>
+        <tr><th>Name</th><th>Notes</th></tr>
+        <tr><td>Item</td><td><p>First<br><br>Second</p><p><br>Third</p></td></tr>
+    </table>"#;
+    let m = process(
+        html,
+        &Options {
+            only_main_content: false,
+            ..Options::default()
+        },
+    )
+    .markdown;
+    assert!(m.contains("| Item | First Second Third |"), "{m}");
+    assert!(!m.contains("  "), "unexpected double space in table: {m}");
+}
+
+#[test]
+fn metadata_extracts_body_time_and_jsonld_and_skips_clean_body() {
+    let html_head_only = r#"<html><head><title>Head Only</title><meta name="description" content="Desc"></head>
+        <body><article><p>Plain body with no meta, link, script, title, or time tags.</p></article></body></html>"#;
+    let d1 = process(html_head_only, &Options::default());
+    assert_eq!(d1.metadata.title.as_deref(), Some("Head Only"));
+    assert_eq!(d1.metadata.description.as_deref(), Some("Desc"));
+
+    let html_body_meta = r#"<html><head><title>Body Meta</title></head><body>
+        <article><p>Article body</p><time itemprop="dateModified" datetime="2025-02-03">Feb 3, 2025</time></article>
+        <script type="application/ld+json">{"@type":"Article","author":{"name":"Alice"}}</script>
+        </body></html>"#;
+    let d2 = process(html_body_meta, &Options::default());
+    assert_eq!(d2.metadata.modified_time.as_deref(), Some("2025-02-03"));
+    assert_eq!(d2.metadata.author.as_deref(), Some("Alice"));
+    assert!(d2.metadata.is_article);
+}

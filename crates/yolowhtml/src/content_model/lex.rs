@@ -1,14 +1,15 @@
 //! 零堆分配单遍词法与文本统计：
-//! - 多语言功能词密度（jusText, Pomikálek 2011，EN/DE/FR/ES/IT/PT/NL/CJK）；
-//! - 5 类字符 Shannon 熵、标点/数字/大写/符号比例；
-//! - Aho-Corasick DFA 单遍匹配跨站点非正文标题与 Cookie/版权声明；
-//! - FNV-1a 快速哈希（重复短块计数与 DEPTA 兄弟签名）。
+//! - 多语言功能词密度（jusText, Pomikálek 2011，EN/DE/FR/ES/IT/PT/NL/PL/TR/ID/VI/RU/AR/CJK）；
+//!   拉丁停用词编译期打包为 1024 槽 u64 开放寻址表（O(1) 单字比较，零分支跳转链）；
+//! - 5 类字符 Shannon 熵（复用 Padé `fast_ln` 零 libm `log2`）、标点/数字/大写/符号比例；
+//! - Aho-Corasick 自动 SIMD (Teddy) 预筛单遍匹配跨站点非正文标题与 Cookie/版权声明；
+//! - 256-bit 栈上 `AnchorBloom`（带 SplitMix64 雪崩混合）与 64-bit 词型多样性 `ttr_64`。
 
-use std::sync::LazyLock;
+use super::lex_dict::{is_cjk, is_cjk_stopchar, is_latin_stopword_bytes, is_non_latin_stopword};
+pub(crate) use super::lex_dict::{is_cookie_or_legal_text, is_noise_heading_text};
+use super::structure::fast_ln;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
-
-/// 64-bit FNV-1a 哈希器（页内结构/重复计数用，非加密场景，比 SipHash 快数倍）。
+/// 64-bit FNV-1a 哈希器（页内结构/重复计数用，非加密场景）。
 #[derive(Clone, Copy)]
 pub(crate) struct Fnv64(u64);
 
@@ -17,11 +18,16 @@ impl Fnv64 {
         Self(0xcbf2_9ce4_8422_2325)
     }
 
+    #[inline(always)]
+    pub(crate) fn write_byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+
     #[inline]
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            self.write_byte(b);
         }
     }
 
@@ -41,187 +47,220 @@ impl Fnv64 {
     }
 }
 
-static NOISE_HEADING_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasickBuilder::new()
-        .ascii_case_insensitive(true)
-        .kind(Some(AhoCorasickKind::DFA))
-        .build([
-            "related",
-            "recommended",
-            "similar",
-            "also viewed",
-            "also bought",
-            "also like",
-            "you may also",
-            "you might also",
-            "more from",
-            "more stories",
-            "more articles",
-            "more news",
-            "most popular",
-            "trending",
-            "sponsored",
-            "advertisement",
-            "newsletter",
-            "subscribe",
-            "sign up",
-            "cookie",
-            "follow us",
-            "leave a reply",
-            "leave a comment",
-            "comments",
-            "share this",
-            "about the author",
-            "quick links",
-            "customer service",
-            "recently viewed",
-            "people also",
-            "customers also",
-            "shop similar",
-            "相关推荐",
-            "相关文章",
-            "热门文章",
-            "猜你喜欢",
-            "发表评论",
-            "热门推荐",
-        ])
-        .expect("noise heading AC")
-});
+#[inline(always)]
+fn avalanche64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
-static COOKIE_LEGAL_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasickBuilder::new()
-        .ascii_case_insensitive(true)
-        .kind(Some(AhoCorasickKind::DFA))
-        .build([
-            "we use cookies",
-            "uses cookies",
-            "cookie policy",
-            "cookie notice",
-            "cookie preferences",
-            "accept all cookies",
-            "manage cookies",
-            "privacy preferences",
-            "all rights reserved",
-            "terms of service",
-            "terms of use",
-            "privacy policy",
-            "do not sell my personal",
-            "your privacy choices",
-        ])
-        .expect("cookie legal AC")
-});
+/// 零堆分配 256-bit 栈上 Bloom 主题锚点签名（Page-Anchor BM25/PMI 话题凝聚度）。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnchorBloom {
+    bits: [u64; 4],
+    count: u16,
+}
 
-/// 跨站点通用的非正文小节标题线索（单遍 DFA，零堆分配）。
-#[inline]
-pub(crate) fn is_noise_heading_text(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.len() > 90 {
-        return false;
+impl AnchorBloom {
+    #[inline]
+    fn insert_hash(&mut self, h: u64) {
+        let m = avalanche64(h);
+        let b1 = (m as usize) & 255;
+        let b2 = ((m >> 16) as usize) & 255;
+        self.bits[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.bits[b2 >> 6] |= 1u64 << (b2 & 63);
+        self.count = self.count.saturating_add(1);
     }
-    NOISE_HEADING_AC.is_match(trimmed)
-}
 
-/// 跨站点通用的 Cookie 横幅 / 版权声明文本线索（单遍 DFA，零堆分配）。
-#[inline]
-pub(crate) fn is_cookie_or_legal_text(s: &str) -> bool {
-    if s.len() < 12 || s.len() > 800 {
-        return false;
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
     }
-    COOKIE_LEGAL_AC.is_match(s)
+
+    #[inline]
+    pub(crate) fn contains_hash(&self, h: u64) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let m = avalanche64(h);
+        let b1 = (m as usize) & 255;
+        let b2 = ((m >> 16) as usize) & 255;
+        ((self.bits[b1 >> 6] >> (b1 & 63)) & 1 != 0) && ((self.bits[b2 >> 6] >> (b2 & 63)) & 1 != 0)
+    }
+
+    /// 从页面标题与摘要文本构建 256-bit 内容词 Bloom 签名（零堆分配）。
+    pub(crate) fn from_texts(title: Option<&str>, desc: Option<&str>) -> Self {
+        let mut bloom = Self::default();
+        for text in [title, desc].into_iter().flatten() {
+            bloom.ingest(text);
+        }
+        bloom
+    }
+
+    fn ingest(&mut self, text: &str) {
+        let mut buf = [0u8; 24];
+        let mut wlen = 0usize;
+        let mut ascii_word = true;
+        let mut wh = Fnv64::new();
+        let mut non_ascii_buf = [0u8; 32];
+        let mut non_ascii_len = 0usize;
+
+        let flush = |bloom: &mut Self,
+                     buf: &[u8; 24],
+                     wlen: &mut usize,
+                     ascii_word: &mut bool,
+                     wh: &mut Fnv64,
+                     na_buf: &[u8; 32],
+                     na_len: &mut usize| {
+            if *wlen > 0 {
+                if *ascii_word {
+                    if *wlen >= 3 && !(*wlen <= 6 && is_latin_stopword_bytes(&buf[..*wlen])) {
+                        bloom.insert_hash(wh.finish());
+                    }
+                } else if *wlen >= 2 {
+                    let is_stop = *na_len <= na_buf.len()
+                        && std::str::from_utf8(&na_buf[..*na_len]).is_ok_and(is_non_latin_stopword);
+                    if !is_stop {
+                        bloom.insert_hash(wh.finish());
+                    }
+                }
+                *wlen = 0;
+                *ascii_word = true;
+                *wh = Fnv64::new();
+                *na_len = 0;
+            }
+        };
+
+        for c in text.chars() {
+            if is_cjk(c) {
+                flush(
+                    self,
+                    &buf,
+                    &mut wlen,
+                    &mut ascii_word,
+                    &mut wh,
+                    &non_ascii_buf,
+                    &mut non_ascii_len,
+                );
+                if !is_cjk_stopchar(c) {
+                    let mut ch = Fnv64::new();
+                    ch.write_u32(c as u32);
+                    self.insert_hash(ch.finish());
+                }
+            } else if c.is_alphanumeric() {
+                if c.is_ascii() {
+                    let lb = (c as u8).to_ascii_lowercase();
+                    if wlen < buf.len() {
+                        buf[wlen] = lb;
+                        wh.write_byte(lb);
+                    }
+                    if !ascii_word {
+                        if non_ascii_len < non_ascii_buf.len() {
+                            non_ascii_buf[non_ascii_len] = lb;
+                            non_ascii_len += 1;
+                        } else {
+                            non_ascii_len = non_ascii_buf.len() + 1;
+                        }
+                    }
+                    wlen += 1;
+                } else {
+                    if ascii_word && wlen > 0 {
+                        // 词内首次由 ASCII 转入非 ASCII：把已有 ASCII 前缀同步到 `non_ascii_buf`，
+                        // 防止混合词如 `"aи"` 被截成 `"и"` 误判为俄语停用词。
+                        let copy_n = wlen.min(buf.len());
+                        if wlen <= non_ascii_buf.len() && copy_n == wlen {
+                            non_ascii_buf[..copy_n].copy_from_slice(&buf[..copy_n]);
+                            non_ascii_len = copy_n;
+                        } else {
+                            non_ascii_len = non_ascii_buf.len() + 1;
+                        }
+                    }
+                    ascii_word = false;
+                    wlen += 1;
+                    for lc in c.to_lowercase() {
+                        wh.write_u32(lc as u32);
+                        let mut tmp = [0u8; 4];
+                        let s = lc.encode_utf8(&mut tmp);
+                        if non_ascii_len + s.len() <= non_ascii_buf.len() {
+                            non_ascii_buf[non_ascii_len..non_ascii_len + s.len()]
+                                .copy_from_slice(s.as_bytes());
+                            non_ascii_len += s.len();
+                        } else {
+                            non_ascii_len = non_ascii_buf.len() + 1;
+                        }
+                    }
+                }
+            } else {
+                flush(
+                    self,
+                    &buf,
+                    &mut wlen,
+                    &mut ascii_word,
+                    &mut wh,
+                    &non_ascii_buf,
+                    &mut non_ascii_len,
+                );
+            }
+        }
+        flush(
+            self,
+            &buf,
+            &mut wlen,
+            &mut ascii_word,
+            &mut wh,
+            &non_ascii_buf,
+            &mut non_ascii_len,
+        );
+    }
 }
 
-/// 多语言高频功能词（jusText Pomikálek 2011 思路，覆盖 EN/DE/FR/ES/IT/PT/NL ASCII 小写词，免 UTF-8 校验）。
-#[inline]
-fn is_latin_stopword_bytes(w: &[u8]) -> bool {
-    matches!(
-        w,
-        // English
-        b"the" | b"be" | b"to" | b"of" | b"and" | b"a" | b"in" | b"that" | b"have" | b"i"
-            | b"it" | b"for" | b"not" | b"on" | b"with" | b"he" | b"as" | b"you" | b"do" | b"at"
-            | b"this" | b"but" | b"his" | b"by" | b"from" | b"they" | b"we" | b"say" | b"her"
-            | b"she" | b"or" | b"an" | b"will" | b"my" | b"one" | b"all" | b"would" | b"there"
-            | b"their" | b"what" | b"so" | b"up" | b"out" | b"if" | b"about" | b"who" | b"get"
-            | b"which" | b"go" | b"me" | b"when" | b"make" | b"can" | b"like" | b"time" | b"no"
-            | b"just" | b"him" | b"know" | b"take" | b"into" | b"your" | b"some" | b"could"
-            | b"them" | b"than" | b"then" | b"now" | b"only" | b"its" | b"also" | b"are"
-            | b"was" | b"were" | b"been" | b"has" | b"had" | b"is" | b"more"
-            // German
-            | b"der" | b"die" | b"das" | b"und" | b"ist" | b"nicht" | b"ein" | b"eine" | b"zu"
-            | b"mit" | b"sich" | b"auf" | b"von" | b"den" | b"dem" | b"des" | b"im" | b"auch"
-            | b"als" | b"es" | b"sind" | b"war" | b"werden" | b"bei" | b"nach" | b"wie" | b"aus"
-            // French
-            | b"le" | b"la" | b"les" | b"de" | b"du" | b"et" | b"un" | b"une" | b"est" | b"pour"
-            | b"dans" | b"que" | b"qui" | b"pas" | b"sur" | b"plus" | b"par" | b"au" | b"aux"
-            | b"avec" | b"ce" | b"il" | b"elle" | b"nous" | b"vous" | b"sont" | b"mais" | b"ou"
-            // Spanish / Portuguese / Italian
-            | b"el" | b"los" | b"las" | b"del" | b"en" | b"por" | b"con" | b"para" | b"una"
-            | b"su" | b"se" | b"al" | b"lo" | b"como" | b"pero" | b"sus" | b"o" | b"os" | b"um"
-            | b"uma" | b"em" | b"da" | b"dos" | b"di" | b"che" | b"per" | b"non" | b"nel"
-            | b"della" | b"dei" | b"sono"
-            // Dutch
-            | b"het" | b"een" | b"van" | b"op" | b"met" | b"voor" | b"zijn" | b"aan" | b"ook"
-    )
-}
+/// ASCII 字节词法分类表：单次查表替代 5 级分支链（与 `char::is_whitespace` 一致含 0x0b）。
+const LEX_OTHER: u8 = 0;
+const LEX_WS: u8 = 1;
+const LEX_LOWER: u8 = 2;
+const LEX_UPPER: u8 = 3;
+const LEX_DIGIT: u8 = 4;
+const LEX_PUNCT: u8 = 5;
+const LEX_COLON: u8 = 6;
+const LEX_DOLLAR: u8 = 7;
+const LEX_SYM: u8 = 8;
 
-#[inline]
-fn is_cjk_stopchar(c: char) -> bool {
-    matches!(
-        c,
-        '的' | '了'
-            | '是'
-            | '在'
-            | '和'
-            | '有'
-            | '不'
-            | '这'
-            | '为'
-            | '与'
-            | '之'
-            | '也'
-            | '就'
-            | '都'
-            | '而'
-            | '及'
-            | '着'
-            | '或'
-            | '于'
-            | '将'
-            | '对'
-            | '被'
-            | '把'
-            | '从'
-            | 'の'
-            | 'に'
-            | 'を'
-            | 'は'
-            | 'が'
-            | 'で'
-            | 'て'
-            | 'と'
-            | 'も'
-            | 'な'
-            | 'た'
-            | 'し'
-            | '이'
-            | '가'
-            | '은'
-            | '는'
-            | '을'
-            | '를'
-            | '의'
-            | '에'
-            | '도'
-            | '로'
-    )
-}
-
-#[inline]
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c,
-        '\u{4E00}'..='\u{9FFF}' | '\u{3040}'..='\u{30FF}' | '\u{AC00}'..='\u{D7AF}'
-    )
-}
+static ASCII_LEX_CLASS: [u8; 256] = {
+    let mut t = [LEX_OTHER; 256];
+    t[b' ' as usize] = LEX_WS;
+    t[b'\t' as usize] = LEX_WS;
+    t[b'\n' as usize] = LEX_WS;
+    t[0x0b] = LEX_WS;
+    t[0x0c] = LEX_WS;
+    t[b'\r' as usize] = LEX_WS;
+    let mut c = b'a';
+    while c <= b'z' {
+        t[c as usize] = LEX_LOWER;
+        c += 1;
+    }
+    let mut c = b'A';
+    while c <= b'Z' {
+        t[c as usize] = LEX_UPPER;
+        c += 1;
+    }
+    let mut c = b'0';
+    while c <= b'9' {
+        t[c as usize] = LEX_DIGIT;
+        c += 1;
+    }
+    t[b',' as usize] = LEX_PUNCT;
+    t[b'.' as usize] = LEX_PUNCT;
+    t[b'!' as usize] = LEX_PUNCT;
+    t[b'?' as usize] = LEX_PUNCT;
+    t[b';' as usize] = LEX_PUNCT;
+    t[b':' as usize] = LEX_COLON;
+    t[b'$' as usize] = LEX_DOLLAR;
+    t[b'%' as usize] = LEX_SYM;
+    t[b'|' as usize] = LEX_SYM;
+    t
+};
 
 /// 字符类别统计与 5 类字符 Shannon 熵（bits）。
 #[derive(Clone, Copy, Default)]
@@ -235,7 +274,7 @@ pub(crate) struct CharStats {
     pub entropy: f32,
 }
 
-/// 单遍扫描得到的完整块文本统计（与先规范空白再分别扫描逐 bit 等价）。
+/// 单遍扫描得到的完整块文本统计（融合页面锚点话题重合、64-bit 词汇多样性、价格/键值微结构）。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BlockTextStats {
     pub text_bytes: u32,
@@ -244,15 +283,21 @@ pub(crate) struct BlockTextStats {
     pub avg_wlen: f32,
     pub cstats: CharStats,
     pub short_hash: Option<u64>,
+    pub anchor_hits: u32,
+    pub content_words: u32,
+    pub ttr_64: f32,
+    pub has_price_or_unit: bool,
+    pub is_kv_pair: bool,
 }
 
-/// 仅数链接文本词数（ASCII 字节快速路径，零堆分配）。
+/// 仅数链接文本词数（ASCII 查表快速路径，零堆分配）。
 pub(crate) fn count_words_only(text: &str) -> u32 {
     if text.is_ascii() {
         let mut words = 0u32;
         let mut in_word = false;
         for &b in text.as_bytes() {
-            if b.is_ascii_alphanumeric() {
+            let cls = ASCII_LEX_CLASS[b as usize];
+            if (LEX_LOWER..=LEX_DIGIT).contains(&cls) {
                 if !in_word {
                     words += 1;
                     in_word = true;
@@ -281,12 +326,12 @@ pub(crate) fn count_words_only(text: &str) -> u32 {
     words
 }
 
-/// 单遍融合统计：同时完成规范字节数、词数/多语言停用词、平均词长、5 类字符统计与 Shannon 熵、短块哈希。
-pub(crate) fn analyze_block_text(text: &str) -> BlockTextStats {
+/// 单遍融合统计：同时完成规范字节数、词数/多语言停用词、页面锚点重合、64-bit 词汇多样性、价格/键值特征与短块哈希。
+pub(crate) fn analyze_block_text(text: &str, anchor: &AnchorBloom) -> BlockTextStats {
     if text.is_ascii() {
-        analyze_ascii(text.as_bytes())
+        analyze_ascii(text.as_bytes(), anchor)
     } else {
-        analyze_unicode(text)
+        analyze_unicode(text, anchor)
     }
 }
 
@@ -306,6 +351,11 @@ fn finalize_stats(
     starts_upper: bool,
     ends_sent: bool,
     hash: Fnv64,
+    anchor_hits: u32,
+    content_words: u32,
+    ttr_mask: u64,
+    has_currency: bool,
+    has_colon_sep: bool,
 ) -> BlockTextStats {
     let avg_wlen = if words > 0 {
         word_chars as f32 / words as f32
@@ -315,24 +365,29 @@ fn finalize_stats(
     let cstats = if total_non_ws == 0 {
         CharStats::default()
     } else {
-        let t = total_non_ws as f32;
+        let inv_t = 1.0 / total_non_ws as f32;
         let alpha_ascii = (lower + upper).max(1) as f32;
-        let mut entropy = 0.0f32;
+        let mut entropy_nats = 0.0f32;
         for &cnt in &[lower, upper, digit, punct + sym, non_ascii] {
             if cnt > 0 && cnt < total_non_ws {
-                let p = cnt as f32 / t;
-                entropy -= p * p.log2();
+                let p = cnt as f32 * inv_t;
+                entropy_nats -= p * fast_ln(p);
             }
         }
         CharStats {
             punct_cnt: punct as f32,
             ends_sent: f32::from(ends_sent),
             starts_upper: f32::from(starts_upper),
-            digit_ratio: digit as f32 / t,
+            digit_ratio: digit as f32 * inv_t,
             upper_ratio: upper as f32 / alpha_ascii,
-            sym_ratio: sym as f32 / t,
-            entropy,
+            sym_ratio: sym as f32 * inv_t,
+            entropy: entropy_nats * std::f32::consts::LOG2_E,
         }
+    };
+    let ttr_64 = if words == 0 {
+        0.0
+    } else {
+        (ttr_mask.count_ones() as f32 / words.min(64) as f32).min(1.0)
     };
     BlockTextStats {
         text_bytes,
@@ -341,10 +396,15 @@ fn finalize_stats(
         avg_wlen,
         cstats,
         short_hash: (text_bytes <= 80).then(|| hash.finish()),
+        anchor_hits,
+        content_words,
+        ttr_64,
+        has_price_or_unit: has_currency && digit > 0,
+        is_kv_pair: has_colon_sep && (2..=18).contains(&words),
     }
 }
 
-fn analyze_ascii(bytes: &[u8]) -> BlockTextStats {
+fn analyze_ascii(bytes: &[u8], anchor: &AnchorBloom) -> BlockTextStats {
     let mut text_bytes = 0u32;
     let mut in_ws = true;
     let mut words = 0u32;
@@ -352,6 +412,7 @@ fn analyze_ascii(bytes: &[u8]) -> BlockTextStats {
     let mut word_chars = 0u32;
     let mut buf = [0u8; 24];
     let mut wlen = 0usize;
+    let mut wh = Fnv64::new();
 
     let mut total_non_ws = 0u32;
     let mut lower = 0u32;
@@ -362,23 +423,68 @@ fn analyze_ascii(bytes: &[u8]) -> BlockTextStats {
     let mut first_b = 0u8;
     let mut last_b = 0u8;
     let mut hash = Fnv64::new();
+    let mut anchor_hits = 0u32;
+    let mut content_words = 0u32;
+    let mut ttr_mask = 0u64;
+    let mut has_currency = false;
+    let mut has_colon_sep = false;
+    let check_anchor = !anchor.is_empty();
 
-    for &b in bytes {
-        if b.is_ascii_whitespace() {
-            if wlen > 0 {
-                words += 1;
-                word_chars += wlen as u32;
-                if wlen <= 12 && is_latin_stopword_bytes(&buf[..wlen]) {
-                    stops += 1;
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn flush_ascii_word(
+        words: &mut u32,
+        stops: &mut u32,
+        word_chars: &mut u32,
+        buf: &[u8; 24],
+        wlen: &mut usize,
+        wh: &mut Fnv64,
+        ttr_mask: &mut u64,
+        content_words: &mut u32,
+        anchor_hits: &mut u32,
+        check_anchor: bool,
+        anchor: &AnchorBloom,
+    ) {
+        if *wlen > 0 {
+            *words += 1;
+            *word_chars += *wlen as u32;
+            let h = wh.finish();
+            *ttr_mask |= 1u64 << (h & 63);
+            if *wlen <= 6 && is_latin_stopword_bytes(&buf[..*wlen]) {
+                *stops += 1;
+            } else if *wlen >= 3 {
+                *content_words += 1;
+                if check_anchor && anchor.contains_hash(h) {
+                    *anchor_hits += 1;
                 }
-                wlen = 0;
             }
+            *wlen = 0;
+            *wh = Fnv64::new();
+        }
+    }
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        let cls = ASCII_LEX_CLASS[b as usize];
+        if cls == LEX_WS {
+            flush_ascii_word(
+                &mut words,
+                &mut stops,
+                &mut word_chars,
+                &buf,
+                &mut wlen,
+                &mut wh,
+                &mut ttr_mask,
+                &mut content_words,
+                &mut anchor_hits,
+                check_anchor,
+                anchor,
+            );
             in_ws = true;
             continue;
         }
         if in_ws {
             if total_non_ws > 0 {
-                text_bytes += 1; // 词间单空格
+                text_bytes += 1;
             } else {
                 first_b = b;
             }
@@ -388,57 +494,86 @@ fn analyze_ascii(bytes: &[u8]) -> BlockTextStats {
         total_non_ws += 1;
         last_b = b;
 
-        if b.is_ascii_lowercase() {
-            lower += 1;
-            if wlen < buf.len() {
-                buf[wlen] = b;
-            }
-            wlen += 1;
-            if text_bytes <= 84 {
-                hash.write_bytes(&[b]);
-            }
-        } else if b.is_ascii_uppercase() {
-            upper += 1;
-            let lb = b + 32;
-            if wlen < buf.len() {
-                buf[wlen] = lb;
-            }
-            wlen += 1;
-            if text_bytes <= 84 {
-                hash.write_bytes(&[lb]);
-            }
-        } else if b.is_ascii_digit() {
-            digit += 1;
-            if wlen < buf.len() {
-                buf[wlen] = b;
-            }
-            wlen += 1;
-            if text_bytes <= 84 {
-                hash.write_bytes(&[b]);
-            }
-        } else {
-            if wlen > 0 {
-                words += 1;
-                word_chars += wlen as u32;
-                if wlen <= 12 && is_latin_stopword_bytes(&buf[..wlen]) {
-                    stops += 1;
+        match cls {
+            LEX_LOWER => {
+                lower += 1;
+                if wlen < buf.len() {
+                    buf[wlen] = b;
+                    wh.write_byte(b);
                 }
-                wlen = 0;
+                wlen += 1;
+                if text_bytes <= 84 {
+                    hash.write_byte(b);
+                }
             }
-            match b {
-                b',' | b'.' | b'!' | b'?' | b';' | b':' => punct += 1,
-                b'$' | b'%' | b'|' => sym += 1,
-                _ => {}
+            LEX_UPPER => {
+                upper += 1;
+                let lb = b + 32;
+                if wlen < buf.len() {
+                    buf[wlen] = lb;
+                    wh.write_byte(lb);
+                }
+                wlen += 1;
+                if text_bytes <= 84 {
+                    hash.write_byte(lb);
+                }
+            }
+            LEX_DIGIT => {
+                digit += 1;
+                if wlen < buf.len() {
+                    buf[wlen] = b;
+                    wh.write_byte(b);
+                }
+                wlen += 1;
+                if text_bytes <= 84 {
+                    hash.write_byte(b);
+                }
+            }
+            _ => {
+                flush_ascii_word(
+                    &mut words,
+                    &mut stops,
+                    &mut word_chars,
+                    &buf,
+                    &mut wlen,
+                    &mut wh,
+                    &mut ttr_mask,
+                    &mut content_words,
+                    &mut anchor_hits,
+                    check_anchor,
+                    anchor,
+                );
+                match cls {
+                    LEX_PUNCT => punct += 1,
+                    LEX_COLON => {
+                        punct += 1;
+                        if words >= 1 && !bytes.get(idx + 1..idx + 3).is_some_and(|s| s == b"//") {
+                            has_colon_sep = true;
+                        }
+                    }
+                    LEX_DOLLAR => {
+                        sym += 1;
+                        has_currency = true;
+                    }
+                    LEX_SYM => sym += 1,
+                    _ => {}
+                }
             }
         }
     }
-    if wlen > 0 {
-        words += 1;
-        word_chars += wlen as u32;
-        if wlen <= 12 && is_latin_stopword_bytes(&buf[..wlen]) {
-            stops += 1;
-        }
-    }
+    flush_ascii_word(
+        &mut words,
+        &mut stops,
+        &mut word_chars,
+        &buf,
+        &mut wlen,
+        &mut wh,
+        &mut ttr_mask,
+        &mut content_words,
+        &mut anchor_hits,
+        check_anchor,
+        anchor,
+    );
     finalize_stats(
         text_bytes,
         words,
@@ -454,10 +589,15 @@ fn analyze_ascii(bytes: &[u8]) -> BlockTextStats {
         first_b.is_ascii_uppercase(),
         matches!(last_b, b'.' | b'!' | b'?'),
         hash,
+        anchor_hits,
+        content_words,
+        ttr_mask,
+        has_currency,
+        has_colon_sep,
     )
 }
 
-fn analyze_unicode(text: &str) -> BlockTextStats {
+fn analyze_unicode(text: &str, anchor: &AnchorBloom) -> BlockTextStats {
     let mut text_bytes = 0u32;
     let mut in_ws = true;
     let mut words = 0u32;
@@ -466,6 +606,9 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
     let mut buf = [0u8; 24];
     let mut wlen = 0usize;
     let mut ascii_word = true;
+    let mut wh = Fnv64::new();
+    let mut na_buf = [0u8; 32];
+    let mut na_len = 0usize;
 
     let mut total_non_ws = 0u32;
     let mut lower = 0u32;
@@ -477,25 +620,53 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
     let mut first_c = '\0';
     let mut last_c = '\0';
     let mut hash = Fnv64::new();
+    let mut anchor_hits = 0u32;
+    let mut content_words = 0u32;
+    let mut ttr_mask = 0u64;
+    let mut has_currency = false;
+    let mut has_colon_sep = false;
+    let check_anchor = !anchor.is_empty();
 
+    #[allow(clippy::too_many_arguments)]
     let flush = |words: &mut u32,
                  stops: &mut u32,
                  word_chars: &mut u32,
                  buf: &[u8; 24],
                  wlen: &mut usize,
-                 ascii_word: &mut bool| {
+                 ascii_word: &mut bool,
+                 wh: &mut Fnv64,
+                 na_buf: &[u8; 32],
+                 na_len: &mut usize,
+                 ttr_mask: &mut u64,
+                 content_words: &mut u32,
+                 anchor_hits: &mut u32| {
         if *wlen > 0 {
             *words += 1;
             *word_chars += *wlen as u32;
-            if *ascii_word && *wlen <= 12 && is_latin_stopword_bytes(&buf[..*wlen]) {
+            let h = wh.finish();
+            *ttr_mask |= 1u64 << (h & 63);
+            let is_stop = if *ascii_word {
+                *wlen <= 6 && is_latin_stopword_bytes(&buf[..*wlen])
+            } else {
+                *na_len <= na_buf.len()
+                    && std::str::from_utf8(&na_buf[..*na_len]).is_ok_and(is_non_latin_stopword)
+            };
+            if is_stop {
                 *stops += 1;
+            } else if (*ascii_word && *wlen >= 3) || (!*ascii_word && *wlen >= 2) {
+                *content_words += 1;
+                if check_anchor && anchor.contains_hash(h) {
+                    *anchor_hits += 1;
+                }
             }
             *wlen = 0;
             *ascii_word = true;
+            *wh = Fnv64::new();
+            *na_len = 0;
         }
     };
 
-    for c in text.chars() {
+    for (bidx, c) in text.char_indices() {
         if c.is_whitespace() {
             flush(
                 &mut words,
@@ -504,6 +675,12 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
                 &buf,
                 &mut wlen,
                 &mut ascii_word,
+                &mut wh,
+                &na_buf,
+                &mut na_len,
+                &mut ttr_mask,
+                &mut content_words,
+                &mut anchor_hits,
             );
             in_ws = true;
             continue;
@@ -531,11 +708,18 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
             ',' | '.' | '!' | '?' | ';' | ':' | '，' | '。' | '！' | '？' | '；' | '：'
         ) {
             punct += 1;
+            if matches!(c, ':' | '：')
+                && (words >= 1 || wlen > 0)
+                && !text[bidx + c.len_utf8()..].starts_with("//")
+            {
+                has_colon_sep = true;
+            }
         } else if matches!(
             c,
             '$' | '€'
                 | '£'
                 | '¥'
+                | '₹'
                 | '%'
                 | '|'
                 | '·'
@@ -549,6 +733,9 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
                 | '☆'
         ) {
             sym += 1;
+            if matches!(c, '$' | '€' | '£' | '¥' | '₹') {
+                has_currency = true;
+            }
         } else if !c.is_ascii() {
             non_ascii += 1;
         }
@@ -561,11 +748,26 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
                 &buf,
                 &mut wlen,
                 &mut ascii_word,
+                &mut wh,
+                &na_buf,
+                &mut na_len,
+                &mut ttr_mask,
+                &mut content_words,
+                &mut anchor_hits,
             );
             words += 1;
             word_chars += 1;
+            let mut ch = Fnv64::new();
+            ch.write_u32(c as u32);
+            let h = ch.finish();
+            ttr_mask |= 1u64 << (h & 63);
             if is_cjk_stopchar(c) {
                 stops += 1;
+            } else {
+                content_words += 1;
+                if check_anchor && anchor.contains_hash(h) {
+                    anchor_hits += 1;
+                }
             }
             if text_bytes <= 84 {
                 hash.write_u32(c as u32);
@@ -575,16 +777,43 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
                 let lb = (c as u8).to_ascii_lowercase();
                 if wlen < buf.len() {
                     buf[wlen] = lb;
+                    wh.write_byte(lb);
+                }
+                if !ascii_word {
+                    if na_len < na_buf.len() {
+                        na_buf[na_len] = lb;
+                        na_len += 1;
+                    } else {
+                        na_len = na_buf.len() + 1;
+                    }
                 }
                 wlen += 1;
                 if text_bytes <= 84 {
-                    hash.write_bytes(&[lb]);
+                    hash.write_byte(lb);
                 }
             } else {
+                if ascii_word && wlen > 0 {
+                    let copy_n = wlen.min(buf.len());
+                    if wlen <= na_buf.len() && copy_n == wlen {
+                        na_buf[..copy_n].copy_from_slice(&buf[..copy_n]);
+                        na_len = copy_n;
+                    } else {
+                        na_len = na_buf.len() + 1;
+                    }
+                }
                 ascii_word = false;
                 wlen += 1;
-                if text_bytes <= 84 {
-                    for lc in c.to_lowercase() {
+                for lc in c.to_lowercase() {
+                    wh.write_u32(lc as u32);
+                    let mut tmp = [0u8; 4];
+                    let s = lc.encode_utf8(&mut tmp);
+                    if na_len + s.len() <= na_buf.len() {
+                        na_buf[na_len..na_len + s.len()].copy_from_slice(s.as_bytes());
+                        na_len += s.len();
+                    } else {
+                        na_len = na_buf.len() + 1;
+                    }
+                    if text_bytes <= 84 {
                         hash.write_u32(lc as u32);
                     }
                 }
@@ -597,6 +826,12 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
                 &buf,
                 &mut wlen,
                 &mut ascii_word,
+                &mut wh,
+                &na_buf,
+                &mut na_len,
+                &mut ttr_mask,
+                &mut content_words,
+                &mut anchor_hits,
             );
         }
     }
@@ -607,6 +842,12 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
         &buf,
         &mut wlen,
         &mut ascii_word,
+        &mut wh,
+        &na_buf,
+        &mut na_len,
+        &mut ttr_mask,
+        &mut content_words,
+        &mut anchor_hits,
     );
     finalize_stats(
         text_bytes,
@@ -623,5 +864,10 @@ fn analyze_unicode(text: &str) -> BlockTextStats {
         first_c.is_uppercase(),
         matches!(last_c, '.' | '!' | '?' | '。' | '！' | '？'),
         hash,
+        anchor_hits,
+        content_words,
+        ttr_mask,
+        has_currency,
+        has_colon_sep,
     )
 }

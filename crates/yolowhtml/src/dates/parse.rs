@@ -12,10 +12,10 @@ use super::{Bounds, Date, dmy, full_year};
 pub(super) const YEAR: &str = "(?:199[0-9]|20[0-3][0-9])";
 
 pub(super) static YMD_NO_SEP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d{8})\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b([0-9]{8})\b").unwrap());
 pub(super) static YMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?:\D|^)(?:({YEAR})[\-/.]([0-1]?[0-9])[\-/.]([0-3]?[0-9])|([0-3]?[0-9])[\-/.]([0-3]?[0-9])[\-/.](\d{{2,4}}))(?:\D|$)"
+        r"(?:\D|^)(?:({YEAR})[\-/.]([0-1]?[0-9])[\-/.]([0-3]?[0-9])|([0-3]?[0-9])[\-/.]([0-3]?[0-9])[\-/.]([0-9]{{2,4}}))(?:\D|$)"
     ))
     .unwrap()
 });
@@ -459,13 +459,18 @@ pub(super) fn cut(s: &str, max_chars: usize) -> &str {
 
 /// htmldate 的 try_date_expr：一小段文本里的日期。数字太少或太多、像时刻、价格、电话、网址的都不要。
 pub(super) fn date_expr(s: &str, b: &Bounds) -> Option<Date> {
+    // 零分配预筛：任何合法日期表达式（含 ISO 8601）都至少含 4 个 ASCII 数字；
+    // 绝大多数 `free_text` 与元素文本不含 4 个数字，直接返回省去 `trim_text` 堆分配与正则扫描。
+    if s.bytes().filter(u8::is_ascii_digit).take(4).count() < 4 {
+        return None;
+    }
     let t = trim_text(s);
     let t = cut(&t, MAX_SEGMENT);
     // 整段就是一个 ISO 8601 时间戳时不用 DISCARD 的启发式（毫秒 `.123Z` 会命中“三位数字”那条）。
     if let Some(d) = parse_iso(t, true) {
         return b.check(Some(d));
     }
-    let digits = t.chars().filter(char::is_ascii_digit).count();
+    let digits = t.bytes().filter(u8::is_ascii_digit).count();
     if !(4..=18).contains(&digits) || DISCARD.is_match(t) {
         return None;
     }
@@ -474,6 +479,9 @@ pub(super) fn date_expr(s: &str, b: &Bounds) -> Option<Date> {
 
 /// htmldate 的 examine_text：元素文本，去掉结尾的非数字部分再解析。
 pub(super) fn examine_text(s: &str, b: &Bounds) -> Option<Date> {
+    if s.bytes().filter(u8::is_ascii_digit).take(4).count() < 4 {
+        return None;
+    }
     let t = trim_text(s);
     if t.chars().count() <= MIN_SEGMENT {
         return None;

@@ -27,9 +27,18 @@ yolowhtml is MIT-licensed. It includes one piece of third-party source code (lis
 - **WHATWG HTML Living Standard** (https://html.spec.whatwg.org/multipage/parsing.html) and **web-platform-tests / html5lib-tests** (https://github.com/web-platform-tests/wpt), BSD-3-Clause.
   Tree-construction rules and named character references in `crates/yolowhtml-dom/`.
 
+## Training datasets for statistical content model weights (not redistributed)
+
+The compact 15.9 KiB quantized tree weights in `crates/yolowhtml/src/content_model/weights.rs` were trained exclusively on the following permissively licensed datasets (raw HTML and annotations are not redistributed):
+
+- **WebMainBench (`Normal` subset)** (`opendatalab/WebMainBench`), Apache-2.0 License.
+- **Dragnet 2020 Data** (`dragnet-org/dragnet_data`), data under Creative Commons Attribution 4.0 International (CC BY 4.0), code under MIT License.
+- **Mozilla Readability test suite** (`mozilla/readability`), Apache-2.0 License.
+
 ## Benchmark datasets (not redistributed)
 
 - **Firecrawl `scrape-content-dataset-v1`** (597 pages)
-- **Article Extraction Benchmark (AEB)** (150 pages) and **WCXB** (150 pages)
-- **WebMainBench** (800 pages)
+- **Article Extraction Benchmark (AEB)** (181 pages) and **WCXB** (511 test / 2,008 total pages)
+- **WebMainBench** (545-page calibration subset)
+- **CleanEval** (730 pages) and **GoogleTrends-2017** (179 pages)
 - **htmldate evaluation corpus** (1,000 pages)

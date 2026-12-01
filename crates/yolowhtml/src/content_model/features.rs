@@ -1,419 +1,115 @@
-//! DOM 原子内容块（ACU）切分、86 维纯 DOM 特征栈上组装与就地对称树推理。
+//! 122 维跨学科领域不变特征栈上组装与 AVX2 8 块并行 Stage-1 对称决策树就地打分。
 //!
-//! 零文章仲裁依赖、零 `feat` 堆缓冲（128 对齐栈上组装并立即无界检查评分）、
-//! 单遍 ASCII 快速路径词法统计、复用 Skipper 构造期可见字符与硬跳过缓存、11 维零 `ln_1p` 阈值。
+//! 零文章仲裁依赖、零 `feat` 堆缓冲（128 对齐栈上微批转置 + AVX2 8 块并行评分）、
+//! 融合 CETD / jusText / DEPTA / 1-WL 子树同构 / Page-Anchor Bloom / Haar 小波边界对比 /
+//! 主容器重复组占比与节内词法对比。
 
-use yolowhtml_dom::{Html, NodeId, Tag};
+use yolowhtml_dom::{Html, Tag};
 
-use crate::classes::{NEG, POS};
-use crate::dom::{NodeR, is_non_content_tag};
 use crate::extract::Skipper;
-use crate::title_match::{TitleSignature, title_agrees_with};
 
-use super::decode::{FEAT_STRIDE, predict_posterior};
-use super::lex::{
-    CharStats, analyze_block_text, count_words_only, is_cookie_or_legal_text, is_noise_heading_text,
+use super::blocks::{
+    DIST_WEIGHT, F_AFTER_NOISE_H, F_ARTICLE, F_ASIDE, F_CODE, F_FIGURE, F_FOOTER, F_FORM, F_HEADER,
+    F_LIST, F_MAIN, F_NAV, F_QUOTE, F_ROLE_CHROME, F_ROLE_MAIN, F_SEC_COMMENTS, F_TABLE,
+    collect_raw_blocks,
 };
-use super::structure::{
-    build_repeats, compute_page_densities, enclosing_section, is_block_boundary, tree_lca_distance,
+pub(crate) use super::blocks::{
+    PageContext, SB_CHROME_LANDMARK, SB_CODE, SB_DEFAULT_SKIP, SB_ELLIPSIS_P, SB_HAS_LINK,
+    SB_HEADING, SB_IN_COMM, SB_IN_MAIN_ART, SB_P_TAG, SB_SEC_COMMENTS, SB_TABLE, SB_TITLE_HEADING,
+    ScoredBlock,
 };
+use super::decode::{Batch8, FEAT_STRIDE, predict_posterior, predict_posterior_batch8};
+use super::lex::AnchorBloom;
+use super::structure::{build_templates, compute_page_densities, fast_ln};
 
-/// 86 维纯 DOM 领域不变特征（与 `weights.rs` 一一对应）。
-pub(crate) const NUM_FEATURES: usize = 86;
-
-/// 超大病理/模糊输入保护上限：块数超过此上限时直接交由确定性规则链线性渲染。
-pub(crate) const MAX_MODEL_BLOCKS: usize = 12_000;
-
-/// 单个原子内容块的紧致评分摘要（仅 24 字节，避免每块搬运特征数组，且复用 `logit` 免 Viterbi `ln`）。
-#[derive(Clone, Copy)]
-pub(crate) struct ScoredBlock {
-    pub owner: NodeId,
-    pub words: u32,
-    pub post: f32,
-    pub logit: f32,
-    pub lca_dist_prev: u16,
-    pub flags: u16,
-    /// 所属重复兄弟组编号（`u16::MAX` 表示不在任何重复兄弟组内）。
-    pub rep_gid: u16,
-}
-
-pub(crate) const SB_TABLE: u16 = 1 << 0;
-pub(crate) const SB_CODE: u16 = 1 << 1;
-pub(crate) const SB_SEC_COMMENTS: u16 = 1 << 2;
-pub(crate) const SB_P_TAG: u16 = 1 << 3;
-pub(crate) const SB_ELLIPSIS_P: u16 = 1 << 4;
-pub(crate) const SB_TITLE_HEADING: u16 = 1 << 5;
-pub(crate) const SB_HEADING: u16 = 1 << 6;
-pub(crate) const SB_HAS_LINK: u16 = 1 << 7;
-
-/// 轻量页面上下文（免文章候选仲裁与 Outline）。
-pub(crate) struct PageContext<'a> {
-    pub is_declared_article: bool,
-    pub has_og_article: bool,
-    pub title_sig: Option<&'a TitleSignature>,
-}
-
-struct RawBlock<'a> {
-    owner: NodeR<'a>,
-    section: NodeR<'a>,
-    text_bytes: u32,
-    words: u32,
-    link_words: u32,
-    stop_dens: f32,
-    avg_wlen: f32,
-    cstats: CharStats,
-    short_hash: Option<u64>,
-    title_match: bool,
-    cookie_or_legal: bool,
-    ellipsis_p: bool,
-    depth: u16,
-    default_skip: bool,
-    flags: u32,
-}
-
-const F_NAV: u32 = 1 << 0;
-const F_ASIDE: u32 = 1 << 1;
-const F_FOOTER: u32 = 1 << 2;
-const F_HEADER: u32 = 1 << 3;
-const F_MAIN: u32 = 1 << 4;
-const F_ARTICLE: u32 = 1 << 5;
-const F_FORM: u32 = 1 << 6;
-const F_FIGURE: u32 = 1 << 7;
-const F_TABLE: u32 = 1 << 8;
-const F_LIST: u32 = 1 << 9;
-const F_QUOTE: u32 = 1 << 10;
-const F_CODE: u32 = 1 << 11;
-const F_ROLE_CHROME: u32 = 1 << 12;
-const F_ROLE_MAIN: u32 = 1 << 13;
-const F_AFTER_NOISE_H: u32 = 1 << 14;
-const F_SEC_COMMENTS: u32 = 1 << 15;
+/// 122 维跨学科纯 DOM 领域不变特征（86 维基础 + 36 维主题锚点/1-WL同构/Haar小波/主容器组占比/节对比）。
+pub(crate) const NUM_FEATURES: usize = 122;
 
 #[inline]
 fn flag(bits: u32, mask: u32) -> f32 {
     f32::from(bits & mask != 0)
 }
 
-fn collapse_ws_into(src: &str, dst: &mut String) {
-    dst.clear();
-    for (i, part) in src.split_whitespace().enumerate() {
-        if i > 0 {
-            dst.push(' ');
+fn count_dups(pairs: &mut [(u64, u32)], dst: &mut [u32]) {
+    if pairs.len() < 2 {
+        return;
+    }
+    pairs.sort_unstable_by_key(|&(h, _)| h);
+    let mut start = 0;
+    while start < pairs.len() {
+        let h = pairs[start].0;
+        let mut end = start + 1;
+        while end < pairs.len() && pairs[end].0 == h {
+            end += 1;
         }
-        dst.push_str(part);
+        let cnt = (end - start) as u32;
+        if cnt > 1 {
+            for &(_, bi) in &pairs[start..end] {
+                dst[bi as usize] = cnt;
+            }
+        }
+        start = end;
     }
 }
 
-/// 切分文档为原子内容块、栈上组装 86 维纯 DOM 特征并就地用对称树打分；块数超限时提前返回空 `Vec`。
-pub(crate) fn extract_and_score_blocks<'a>(
+/// 组装全部块的 122 维特征并交给回调 `on_block(feat, scored_stub)` 消费。
+fn for_each_block_features<'a>(
     dom: &'a Html<'a>,
     skipper: &Skipper,
     ctx: &PageContext<'a>,
-) -> Vec<ScoredBlock> {
+    mut on_block: impl FnMut(&[f32; NUM_FEATURES], ScoredBlock),
+) -> usize {
     let body = dom.body();
     let n_nodes = dom.len();
     let (body_chars, body_link_chars, _) = skipper.stats(&body);
     if body_chars == 0 {
-        return Vec::new();
+        return 0;
     }
     let body_lc_ratio = body_link_chars as f32 / body_chars as f32;
+    let body_nl_chars = body_chars.saturating_sub(body_link_chars).max(1) as f32;
 
     // 1. 全页 CETD 复合密度与聚合标量（纯行内叶上界剪枝）
     let dens = compute_page_densities(dom, skipper, body_lc_ratio);
 
-    // 2. DEPTA / MDR 宽松重复兄弟组（3 指针预滤 + 零 HashMap 栈内排序）
-    let repeats = build_repeats(dom, skipper);
+    // 2. 单遍后序融合 DEPTA + 1-WL 子树同构模板结构表
+    let templates = build_templates(dom, skipper);
 
-    #[derive(Clone, Copy, Default)]
-    struct WalkState {
-        depth: u16,
-        in_link: bool,
-        def_skipped: bool,
-        flags: u32,
-    }
+    // 3. 零堆分配 256-bit 页面主题锚点 Bloom 签名（<title> + <meta description>）
+    let anchor = AnchorBloom::from_texts(ctx.raw_title, ctx.meta_desc);
 
-    struct Acc<'a> {
-        owner: Option<NodeR<'a>>,
-        raw_text: String,
-        raw_link: String,
-        norm_buf: String,
-        state: WalkState,
-        noise_heading_active: bool,
-        noise_heading_scope_depth: u16,
-        overflowed: bool,
-    }
-
-    impl<'a> Acc<'a> {
-        fn flush(
-            &mut self,
-            out: &mut Vec<RawBlock<'a>>,
-            body: NodeR<'a>,
-            skipper: &Skipper,
-            ctx: &PageContext<'a>,
-        ) {
-            if self.overflowed {
-                self.raw_text.clear();
-                self.raw_link.clear();
-                self.owner = None;
-                return;
-            }
-            let trimmed = self.raw_text.trim();
-            if trimmed.is_empty() {
-                self.raw_text.clear();
-                self.raw_link.clear();
-                self.owner = None;
-                return;
-            }
-            let Some(owner) = self.owner.take() else {
-                self.raw_text.clear();
-                self.raw_link.clear();
-                return;
-            };
-            if out.len() >= MAX_MODEL_BLOCKS {
-                self.overflowed = true;
-                self.raw_text.clear();
-                self.raw_link.clear();
-                return;
-            }
-
-            let ts = analyze_block_text(trimmed);
-            if ts.text_bytes == 0 {
-                self.raw_text.clear();
-                self.raw_link.clear();
-                return;
-            }
-            let link_words = if self.raw_link.is_empty() {
-                0
-            } else {
-                count_words_only(&self.raw_link).min(ts.words)
-            };
-
-            let need_norm = trimmed.len() as u32 != ts.text_bytes;
-            let clean: &str = if need_norm {
-                collapse_ws_into(trimmed, &mut self.norm_buf);
-                &self.norm_buf
-            } else {
-                trimmed
-            };
-
-            let is_h = matches!(
-                owner.tag(),
-                Some(Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6)
-            );
-            if is_h {
-                if is_noise_heading_text(clean) {
-                    self.noise_heading_active = true;
-                    self.noise_heading_scope_depth = self.state.depth.saturating_sub(1);
-                } else if self.noise_heading_active
-                    && self.state.depth <= self.noise_heading_scope_depth + 2
-                {
-                    self.noise_heading_active = false;
-                }
-            } else if self.noise_heading_active && self.state.depth < self.noise_heading_scope_depth
-            {
-                self.noise_heading_active = false;
-            }
-
-            let title_match = clean.len() >= 7
-                && (is_h || (ts.words <= 30 && clean.len() <= 200))
-                && ctx
-                    .title_sig
-                    .is_some_and(|sig| title_agrees_with(sig, clean));
-            let cookie_or_legal = is_cookie_or_legal_text(clean);
-            let ellipsis_p =
-                owner.tag() == Some(Tag::P) && (clean.ends_with("...") || clean.ends_with('…'));
-
-            self.raw_text.clear();
-            self.raw_link.clear();
-
-            let section = enclosing_section(owner, body, skipper);
-            let mut flags = self.state.flags;
-            if self.noise_heading_active && !is_h {
-                flags |= F_AFTER_NOISE_H;
-            }
-
-            out.push(RawBlock {
-                owner,
-                section,
-                text_bytes: ts.text_bytes,
-                words: ts.words,
-                link_words,
-                stop_dens: ts.stops as f32 / ts.words.max(1) as f32,
-                avg_wlen: ts.avg_wlen,
-                cstats: ts.cstats,
-                short_hash: ts.short_hash,
-                title_match,
-                cookie_or_legal,
-                ellipsis_p,
-                depth: self.state.depth,
-                default_skip: self.state.def_skipped,
-                flags,
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_blocks<'a>(
-        node: NodeR<'a>,
-        cur_owner: NodeR<'a>,
-        st: WalkState,
-        acc: &mut Acc<'a>,
-        out: &mut Vec<RawBlock<'a>>,
-        body: NodeR<'a>,
-        skipper: &Skipper,
-        ctx: &PageContext<'a>,
-    ) {
-        if acc.overflowed {
-            return;
-        }
-        for c in node.children() {
-            if acc.overflowed {
-                return;
-            }
-            if let Some(t) = c.as_text() {
-                if t.trim().is_empty() {
-                    if !acc.raw_text.is_empty() {
-                        acc.raw_text.push(' ');
-                    }
-                    continue;
-                }
-                if acc.owner.is_none() {
-                    acc.owner = Some(cur_owner);
-                    acc.state = st;
-                }
-                acc.raw_text.push_str(t);
-                if st.in_link {
-                    acc.raw_link.push_str(t);
-                    acc.raw_link.push(' ');
-                }
-                continue;
-            }
-            let Some(el) = c.as_element() else { continue };
-            let tag = el.tag();
-            let block = is_block_boundary(tag);
-            // O(1) 复用 Skipper 可见字符数：空容器、<img>/<br>/<hr>、惰性/硬跳过子树直接剪枝
-            if skipper.visible_chars(&c) == 0 {
-                if block && !is_non_content_tag(tag) && !skipper.is_hard_skipped_cached(&c) {
-                    acc.flush(out, body, skipper, ctx);
-                } else if !block && !acc.raw_text.is_empty() && c.first_child().is_some() {
-                    acc.raw_text.push(' ');
-                }
-                continue;
-            }
-            if is_non_content_tag(tag) {
-                continue;
-            }
-            let (mut class_attr, mut role_attr) = (None, None);
-            for (name, value) in el.attrs() {
-                match name {
-                    "class" => {
-                        class_attr.get_or_insert(value);
-                    }
-                    "role" => {
-                        role_attr.get_or_insert(value);
-                    }
-                    _ => {}
-                }
-            }
-            if class_attr.is_some_and(crate::classes::is_visually_hidden_class) {
-                continue;
-            }
-            let mut nst = st;
-            nst.depth = st.depth.saturating_add(1);
-            if !nst.def_skipped {
-                nst.def_skipped = skipper.skip_in_mode(&c, false, 0);
-            }
-            nst.in_link |= tag == Tag::A;
-            match tag {
-                Tag::Nav => nst.flags |= F_NAV,
-                Tag::Aside => nst.flags |= F_ASIDE,
-                Tag::Footer => nst.flags |= F_FOOTER,
-                Tag::Header => nst.flags |= F_HEADER,
-                Tag::Main => nst.flags |= F_MAIN,
-                Tag::Article => nst.flags |= F_ARTICLE,
-                Tag::Form => nst.flags |= F_FORM,
-                Tag::Figure | Tag::Figcaption => nst.flags |= F_FIGURE,
-                Tag::Table | Tag::Td | Tag::Th => nst.flags |= F_TABLE,
-                Tag::Ul | Tag::Ol | Tag::Li | Tag::Dl => nst.flags |= F_LIST,
-                Tag::Blockquote => nst.flags |= F_QUOTE,
-                Tag::Pre | Tag::Code => nst.flags |= F_CODE,
-                Tag::Section if skipper.is_comments(&c) => nst.flags |= F_SEC_COMMENTS,
-                _ => {}
-            }
-            if let Some(r) = role_attr {
-                match r {
-                    "navigation" | "menu" | "menubar" | "complementary" | "contentinfo"
-                    | "banner" | "search" | "dialog" => nst.flags |= F_ROLE_CHROME,
-                    "main" | "article" => nst.flags |= F_ROLE_MAIN,
-                    _ => {}
-                }
-            }
-            if block {
-                acc.flush(out, body, skipper, ctx);
-            }
-            let next_owner = if block && tag != Tag::Br {
-                c
-            } else {
-                cur_owner
-            };
-            walk_blocks(c, next_owner, nst, acc, out, body, skipper, ctx);
-            if block {
-                acc.flush(out, body, skipper, ctx);
-            }
-        }
-    }
-
-    let mut raw_blocks = Vec::with_capacity(64);
-    let mut acc = Acc {
-        owner: None,
-        raw_text: String::with_capacity(256),
-        raw_link: String::with_capacity(128),
-        norm_buf: String::new(),
-        state: WalkState::default(),
-        noise_heading_active: false,
-        noise_heading_scope_depth: 0,
-        overflowed: false,
+    let Some(raw_blocks) = collect_raw_blocks(
+        body, body_chars, skipper, &dens.ctd, &templates, ctx, &anchor,
+    ) else {
+        return 0;
     };
-    walk_blocks(
-        body,
-        body,
-        WalkState::default(),
-        &mut acc,
-        &mut raw_blocks,
-        body,
-        skipper,
-        ctx,
-    );
-    acc.flush(&mut raw_blocks, body, skipper, ctx);
-
-    if acc.overflowed {
-        return Vec::new();
-    }
     let nb = raw_blocks.len();
     if nb == 0 {
-        return Vec::new();
+        return 0;
     }
 
-    // 4. 全页统计、重复短文本排序计数、单遍融合 6 层祖先打分
+    // 4. 全页统计、重复短文本 & 1-WL 全局模板频次排序计数
     let mut dup_cnt = vec![1u32; nb];
+    let mut wl_global_cnt = vec![1u32; nb];
     let mut short_pairs: Vec<(u64, u32)> = Vec::new();
-    let mut neg_v = vec![0.0f32; nb];
-    let mut pos_v = vec![0.0f32; nb];
-    let mut anc_discard_v = vec![0.0f32; nb];
-    let mut anc_tier_v = vec![0.0f32; nb];
-    let mut anc_comm_v = vec![0.0f32; nb];
-    let mut best_anc_ctd_v = vec![0.0f32; nb];
+    let mut wl_pairs: Vec<(u64, u32)> = Vec::with_capacity(nb);
 
     let mut page_words = 0u64;
+    let mut page_nl_words = 0u64;
     let mut max_depth = 1u16;
     let mut first_title_h: Option<usize> = None;
 
     for (i, b) in raw_blocks.iter().enumerate() {
         page_words += u64::from(b.words);
+        page_nl_words += u64::from(b.words.saturating_sub(b.link_words));
         if b.depth > max_depth {
             max_depth = b.depth;
         }
         if let Some(hv) = b.short_hash {
             short_pairs.push((hv, i as u32));
+        }
+        let wh = templates.wl_hash[b.owner.id().index()];
+        if wh != 0 {
+            wl_pairs.push((wh, i as u32));
         }
         if first_title_h.is_none()
             && b.title_match
@@ -421,71 +117,12 @@ pub(crate) fn extract_and_score_blocks<'a>(
         {
             first_title_h = Some(i);
         }
-        let (mut neg, mut pos, mut disc, mut tier, mut comm) =
-            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let mut best_ctd = dens.ctd[b.owner.id().index()];
-        let mut hit_body = false;
-        for (d, a) in std::iter::once(b.owner)
-            .chain(b.owner.ancestors())
-            .take(7)
-            .enumerate()
-        {
-            if d < 6 {
-                let wd = 1.0 / (1.0 + d as f32);
-                let cb = skipper.class_bits(&a);
-                if cb & NEG != 0 && neg == 0.0 {
-                    neg = wd;
-                }
-                if cb & POS != 0 && pos == 0.0 {
-                    pos = wd;
-                }
-                let fb = skipper.features(&a);
-                if fb & crate::features::DISCARD != 0 && disc == 0.0 {
-                    disc = wd;
-                }
-                if fb & crate::features::ANY_TIER != 0 && tier == 0.0 {
-                    tier = wd;
-                }
-                if fb & crate::features::COMMENTS != 0 && comm == 0.0 {
-                    comm = wd;
-                }
-            }
-            if d >= 1 && !hit_body {
-                if matches!(a.tag(), Some(Tag::Body | Tag::Html)) {
-                    hit_body = true;
-                } else {
-                    best_ctd = best_ctd.max(dens.ctd[a.id().index()]);
-                }
-            }
-        }
-        neg_v[i] = neg;
-        pos_v[i] = pos;
-        anc_discard_v[i] = disc;
-        anc_tier_v[i] = tier;
-        anc_comm_v[i] = comm;
-        best_anc_ctd_v[i] = best_ctd;
     }
-
-    if !short_pairs.is_empty() {
-        short_pairs.sort_unstable_by_key(|&(h, _)| h);
-        let mut start = 0;
-        while start < short_pairs.len() {
-            let h = short_pairs[start].0;
-            let mut end = start + 1;
-            while end < short_pairs.len() && short_pairs[end].0 == h {
-                end += 1;
-            }
-            let cnt = (end - start) as u32;
-            if cnt > 1 {
-                for &(_, bi) in &short_pairs[start..end] {
-                    dup_cnt[bi as usize] = cnt;
-                }
-            }
-            start = end;
-        }
-    }
+    count_dups(&mut short_pairs, &mut dup_cnt);
+    count_dups(&mut wl_pairs, &mut wl_global_cnt);
 
     let page_words_f = page_words.max(1) as f32;
+    let page_nl_words_f = page_nl_words.max(1) as f32;
     let page_mean_w = page_words_f / (nb as f32);
     let page_prose_ratio = dens.page_p_chars as f32 / (body_chars.max(1) as f32);
 
@@ -512,36 +149,57 @@ pub(crate) fn extract_and_score_blocks<'a>(
         }
     }
 
-    // 6. 前缀和 O(n) 多尺度 Content-Code Blurring（窗口 r=3 与 r=10）
+    // 6. 前缀和 O(n)：多尺度 CCB + Haar 因果/反因果边界对比 + 锚点平滑
     let mut pref_w = vec![0.0f32; nb + 1];
     let mut pref_ld = vec![0.0f32; nb + 1];
     let mut pref_sd = vec![0.0f32; nb + 1];
     let mut pref_ctd = vec![0.0f32; nb + 1];
+    let mut pref_anchor = vec![0.0f32; nb + 1];
     let inv_max_ctd = 1.0 / dens.max_ctd;
     for (i, b) in raw_blocks.iter().enumerate() {
         let w = b.words.max(1) as f32;
-        pref_w[i + 1] = pref_w[i] + (b.words as f32).ln_1p();
+        pref_w[i + 1] = pref_w[i] + fast_ln(1.0 + b.words as f32);
         pref_ld[i + 1] = pref_ld[i] + (b.link_words as f32 / w);
         pref_sd[i + 1] = pref_sd[i] + b.stop_dens;
         pref_ctd[i + 1] = pref_ctd[i] + dens.ctd[b.section.id().index()] * inv_max_ctd;
+        pref_anchor[i + 1] = pref_anchor[i] + b.anchor_overlap;
     }
     let win_avg = |pref: &[f32], i: usize, r: usize| -> f32 {
         let lo = i.saturating_sub(r);
         let hi = (i + r + 1).min(nb);
         (pref[hi] - pref[lo]) / (hi - lo).max(1) as f32
     };
+    let haar_diff = |pref: &[f32], i: usize, r: usize| -> f32 {
+        let l_lo = i.saturating_sub(r);
+        let l_cnt = i - l_lo;
+        let r_hi = (i + 1 + r).min(nb);
+        let r_cnt = r_hi.saturating_sub(i + 1);
+        if l_cnt == 0 || r_cnt == 0 {
+            return 0.0;
+        }
+        (pref[r_hi] - pref[i + 1]) / (r_cnt as f32) - (pref[i] - pref[l_lo]) / (l_cnt as f32)
+    };
 
-    // 7. 同容器聚合特征（O(1) 扁平索引数组）
+    // 7. 同容器与重复模板组聚合特征（O(1) 扁平索引数组）
     #[derive(Default, Clone, Copy)]
     struct SecAgg {
         cnt: u32,
+        p_cnt: u32,
+        ell_p: u32,
+        link_blocks: u32,
         sum_w: f32,
         sum_sd: f32,
         sum_neg: f32,
         sum_pos: f32,
+        sum_comm: f32,
+        sum_anchor: f32,
+        sum_nlw: f32,
     }
     let mut sec_slot = vec![u32::MAX; n_nodes];
     let mut sec_aggs: Vec<SecAgg> = Vec::with_capacity(nb.min(64));
+    let mut rep_anchor_sum = vec![(0.0f32, 0u32); templates.rep_groups.len()];
+    let mut wl_anchor_sum = vec![(0.0f32, 0u32); templates.wl_groups.len()];
+
     for (i, b) in raw_blocks.iter().enumerate() {
         let sid = b.section.id().index();
         let slot = if sec_slot[sid] == u32::MAX {
@@ -554,33 +212,43 @@ pub(crate) fn extract_and_score_blocks<'a>(
         };
         let e = &mut sec_aggs[slot];
         e.cnt += 1;
+        if b.owner.tag() == Some(Tag::P) {
+            e.p_cnt += 1;
+            if b.ellipsis_p {
+                e.ell_p += 1;
+            }
+        }
+        if b.link_words * 2 > b.words {
+            e.link_blocks += 1;
+        }
         e.sum_w += pref_w[i + 1] - pref_w[i];
         e.sum_sd += b.stop_dens;
-        e.sum_neg += neg_v[i];
-        e.sum_pos += pos_v[i];
+        e.sum_neg += DIST_WEIGHT[b.anc.d_neg as usize];
+        e.sum_pos += DIST_WEIGHT[b.anc.d_pos as usize];
+        e.sum_comm += DIST_WEIGHT[b.anc.d_comm as usize];
+        e.sum_anchor += b.anchor_overlap;
+        e.sum_nlw += b.words.saturating_sub(b.link_words) as f32;
+        if b.rep_gid != u32::MAX {
+            let ra = &mut rep_anchor_sum[b.rep_gid as usize];
+            ra.0 += b.anchor_overlap;
+            ra.1 += 1;
+        }
+        if b.wl_gid != u32::MAX {
+            let wa = &mut wl_anchor_sum[b.wl_gid as usize];
+            wa.0 += b.anchor_overlap;
+            wa.1 += 1;
+        }
     }
 
-    // 8. Web2Text 相邻块 DOM-LCA 距离
-    let mut lca_prev = vec![0u16; nb];
-    for i in 1..nb {
-        lca_prev[i] = tree_lca_distance(
-            raw_blocks[i - 1].owner,
-            raw_blocks[i - 1].depth,
-            raw_blocks[i].owner,
-            raw_blocks[i].depth,
-        );
-    }
-
-    // 9. 128 对齐栈上组装 86 维特征并立即调用无界检查对称树打分
-    let mut out = Vec::with_capacity(nb);
-    let mut feat = [0.0f32; FEAT_STRIDE];
     let inv_body_chars = 1.0 / body_chars.max(1) as f32;
+    let inv_body_nl_chars = 1.0 / body_nl_chars;
     let inv_max_td = 1.0 / dens.max_td;
     let inv_max_ntd = 1.0 / dens.max_ntd;
     let inv_max_depth = 1.0 / f32::from(max_depth);
     let inv_nb_denom = 1.0 / nb.saturating_sub(1).max(1) as f32;
     let inv_nb = 1.0 / nb as f32;
     let inv_page_words = 1.0 / page_words_f;
+    let inv_page_nl_words = 1.0 / page_nl_words_f;
     let inv_page_mean_w = 1.0 / page_mean_w.max(1.0);
     let top_art_f = dens.top_art_count as f32;
 
@@ -594,12 +262,14 @@ pub(crate) fn extract_and_score_blocks<'a>(
         let wrapped_td = w as f32 / lines;
 
         let p2_idx = b.section.id().index();
+        let owner_idx = b.owner.id().index();
         let (own_c, _, _) = skipper.stats(&b.owner);
         let own_td = own_c as f32 / skipper.visible_tags(&b.owner) as f32;
         let (sec_c, sec_lc, _) = skipper.stats(&b.section);
         let sec_t = skipper.visible_tags(&b.section);
         let sec_td = sec_c as f32 / sec_t as f32;
         let sec_ntd = sec_c.saturating_sub(sec_lc) as f32 / sec_t as f32;
+        let sec_nl_share = (sec_c.saturating_sub(sec_lc) as f32 * inv_body_nl_chars).min(1.0);
 
         let tag = b.owner.tag();
         let is_heading = matches!(
@@ -612,11 +282,12 @@ pub(crate) fn extract_and_score_blocks<'a>(
             None => (0.0, rel_pos),
         };
 
-        let (rep, rep_gid) = match repeats.nearest(&b.owner) {
-            Some((g, lv, gid)) => (
+        let (rep, rep_gid, rep_nl_share) = if b.rep_gid != u32::MAX {
+            let g = templates.rep_groups[b.rep_gid as usize];
+            (
                 [
                     g.items as f32,
-                    lv as f32,
+                    f32::from(b.rep_lv),
                     g.total_chars as f32 / g.items.max(1) as f32,
                     g.link_chars as f32 / g.total_chars.max(1) as f32,
                     g.total_chars as f32 * inv_body_chars,
@@ -624,9 +295,47 @@ pub(crate) fn extract_and_score_blocks<'a>(
                     g.len_cv,
                     f32::from(g.is_article),
                 ],
-                u16::try_from(gid).unwrap_or(u16::MAX),
-            ),
-            None => ([0.0; 8], u16::MAX),
+                u16::try_from(b.rep_gid).unwrap_or(u16::MAX),
+                (g.total_chars.saturating_sub(g.link_chars) as f32 * inv_body_nl_chars).min(1.0),
+            )
+        } else {
+            ([0.0; 8], u16::MAX, 0.0f32)
+        };
+
+        let (wl_rep, wl_gid, wl_nl_share) = if b.wl_gid != u32::MAX {
+            let g = templates.wl_groups[b.wl_gid as usize];
+            (
+                [
+                    g.items as f32,
+                    g.link_chars as f32 / g.total_chars.max(1) as f32,
+                    g.total_chars as f32 * inv_body_chars,
+                    g.len_cv,
+                    g.with_image as f32 / g.items.max(1) as f32,
+                ],
+                u16::try_from(b.wl_gid).unwrap_or(u16::MAX),
+                (g.total_chars.saturating_sub(g.link_chars) as f32 * inv_body_nl_chars).min(1.0),
+            )
+        } else {
+            ([0.0; 5], u16::MAX, 0.0f32)
+        };
+
+        let group_nl_share = rep_nl_share.max(wl_nl_share);
+        let group_char_share = rep[4].max(wl_rep[2]);
+        let in_ma = (b.flags & (F_ARTICLE | F_MAIN | F_ROLE_MAIN)) != 0;
+        let in_ma_group_signal = if in_ma {
+            group_char_share
+        } else {
+            -group_char_share
+        };
+
+        let rep_anchor_mean = if b.rep_gid != u32::MAX {
+            let (s, c) = rep_anchor_sum[b.rep_gid as usize];
+            s / c.max(1) as f32
+        } else if b.wl_gid != u32::MAX {
+            let (s, c) = wl_anchor_sum[b.wl_gid as usize];
+            s / c.max(1) as f32
+        } else {
+            0.0
         };
 
         let in_mss = f32::from(i >= mss_l && i <= mss_r && best_sum > 0.0);
@@ -637,17 +346,36 @@ pub(crate) fn extract_and_score_blocks<'a>(
         } else {
             0.0
         };
-        let lca_p = f32::from(lca_prev[i]);
+        let lca_p = f32::from(b.lca_prev);
         let lca_n = if i + 1 < nb {
-            f32::from(lca_prev[i + 1])
+            f32::from(raw_blocks[i + 1].lca_prev)
         } else {
             0.0
         };
-        let sa = sec_aggs[sec_slot[p2_idx] as usize];
+        let s_slot = sec_slot[p2_idx];
+        let sa = sec_aggs[s_slot as usize];
         let sc = sa.cnt.max(1) as f32;
         let inv_sc = 1.0 / sc;
 
-        feat[..NUM_FEATURES].copy_from_slice(&[
+        let parent_ctd = b.anc.ctd_hist[1];
+        let ctd_local_ratio = (dens.ctd[owner_idx] / (parent_ctd + 1e-3)).min(10.0);
+        let prev_depth = if i > 0 {
+            f32::from(raw_blocks[i - 1].depth)
+        } else {
+            f32::from(b.depth)
+        };
+        let next_depth = if i + 1 < nb {
+            f32::from(raw_blocks[i + 1].depth)
+        } else {
+            f32::from(b.depth)
+        };
+        let sec_link_frac = sa.link_blocks as f32 * inv_sc;
+        let sec_sd_mean = sa.sum_sd * inv_sc;
+        let sec_anchor_mean = sa.sum_anchor * inv_sc;
+        let sec_comm_mean = sa.sum_comm * inv_sc;
+        let in_comment_list = f32::from((b.flags & F_LIST != 0) && b.anc.d_comm < 6);
+
+        let feat: [f32; NUM_FEATURES] = [
             // Group A: Boilerpipe shallow text (0..7)
             w as f32,
             link_dens,
@@ -671,7 +399,7 @@ pub(crate) fn extract_and_score_blocks<'a>(
             sec_td * inv_max_td,
             sec_ntd * inv_max_ntd,
             dens.ctd[p2_idx] * inv_max_ctd,
-            best_anc_ctd_v[i] * inv_max_ctd,
+            b.anc.best_ctd() * inv_max_ctd,
             sec_lc as f32 / sec_c.max(1) as f32,
             sec_c as f32 * inv_body_chars,
             sec_t as f32,
@@ -694,11 +422,11 @@ pub(crate) fn extract_and_score_blocks<'a>(
             f32::from(tag == Some(Tag::Li)),
             f32::from(matches!(tag, Some(Tag::Td | Tag::Th))),
             f32::from(matches!(tag, Some(Tag::Div | Tag::Section))),
-            neg_v[i],
-            pos_v[i],
-            anc_discard_v[i],
-            anc_tier_v[i],
-            anc_comm_v[i],
+            DIST_WEIGHT[b.anc.d_neg as usize],
+            DIST_WEIGHT[b.anc.d_pos as usize],
+            DIST_WEIGHT[b.anc.d_disc as usize],
+            DIST_WEIGHT[b.anc.d_tier as usize],
+            DIST_WEIGHT[b.anc.d_comm as usize],
             flag(b.flags, F_ROLE_CHROME),
             flag(b.flags, F_ROLE_MAIN),
             // Group E: DOM depth + page-level structure (49..55)
@@ -739,10 +467,50 @@ pub(crate) fn extract_and_score_blocks<'a>(
             win_avg(&pref_ctd, i, 10),
             sc,
             sa.sum_w * inv_sc,
-            sa.sum_sd * inv_sc,
+            sec_sd_mean,
             sa.sum_neg * inv_sc,
             sa.sum_pos * inv_sc,
-        ]);
+            // Group I: Information-Theoretic Page-Anchor BM25/Bloom Topic Cohesion (86..91)
+            b.anchor_overlap,
+            b.anchor_hits as f32,
+            sec_anchor_mean,
+            win_avg(&pref_anchor, i, 5),
+            rep_anchor_mean,
+            // Group J: 1-WL Subtree Isomorphism Template Features (91..97; 96 scale-invariant share)
+            wl_rep[0],
+            wl_rep[1],
+            wl_rep[2],
+            wl_rep[3],
+            wl_rep[4],
+            wl_global_cnt[i] as f32 * inv_nb,
+            // Group K: Signal Processing (Haar Wavelets) + Main-Container Group Dominance (97..104)
+            haar_diff(&pref_ld, i, 5),
+            haar_diff(&pref_w, i, 5),
+            haar_diff(&pref_ctd, i, 5),
+            group_nl_share,
+            in_ma_group_signal,
+            ctd_local_ratio,
+            nlw as f32 * inv_page_nl_words,
+            // Group L: Statistical Linguistics + Section Contrast + Structural Dominance (104..122)
+            b.ttr_64,
+            f32::from(b.has_price_or_unit),
+            f32::from(b.is_kv_pair),
+            sa.ell_p as f32 / sa.p_cnt.max(1) as f32,
+            sec_link_frac,
+            sa.sum_nlw * inv_page_nl_words,
+            ((lca_p + 1.0) / (lca_n + 1.0)).min(16.0),
+            (f32::from(b.depth) - prev_depth) * inv_max_depth,
+            (next_depth - f32::from(b.depth)) * inv_max_depth,
+            f32::from(b.ellipsis_p),
+            link_dens - sec_link_frac,
+            b.stop_dens - sec_sd_mean,
+            page_nl_words_f * inv_page_words,
+            f32::from(in_ma),
+            b.anchor_overlap - sec_anchor_mean,
+            in_comment_list,
+            sec_comm_mean,
+            sec_nl_share,
+        ];
 
         let mut sb_flags = 0u16;
         if b.flags & F_TABLE != 0 {
@@ -769,16 +537,77 @@ pub(crate) fn extract_and_score_blocks<'a>(
         if lw > 0 {
             sb_flags |= SB_HAS_LINK;
         }
-        let (post, logit) = predict_posterior(&feat);
-        out.push(ScoredBlock {
-            owner: b.owner.id(),
-            words: w,
-            post,
-            logit,
-            lca_dist_prev: lca_prev[i],
-            flags: sb_flags,
-            rep_gid,
-        });
+        if b.flags & (F_NAV | F_ASIDE | F_FOOTER) != 0 {
+            sb_flags |= SB_CHROME_LANDMARK;
+        }
+        if b.default_skip {
+            sb_flags |= SB_DEFAULT_SKIP;
+        }
+        if in_ma {
+            sb_flags |= SB_IN_MAIN_ART;
+        }
+        if b.anc.d_comm < 6 {
+            sb_flags |= SB_IN_COMM;
+        }
+
+        on_block(
+            &feat,
+            ScoredBlock {
+                owner: b.owner.id(),
+                words: w,
+                post: 0.5,
+                logit: 0.0,
+                link_dens,
+                anchor_overlap: b.anchor_overlap,
+                sec_slot: s_slot,
+                lca_dist_prev: b.lca_prev,
+                flags: sb_flags,
+                rep_gid,
+                wl_gid,
+            },
+        );
+    }
+    nb
+}
+
+/// 切分文档为原子内容块、组装 122 维跨学科纯 DOM 特征并用 AVX2 8 块并行 Stage-1 对称树打分；超限时返回空 `Vec`。
+pub(crate) fn extract_and_score_blocks<'a>(
+    dom: &'a Html<'a>,
+    skipper: &Skipper,
+    ctx: &PageContext<'a>,
+) -> Vec<ScoredBlock> {
+    let mut out = Vec::with_capacity(64);
+    let mut batch = Batch8::new();
+    let mut lane = 0usize;
+    let mut single_feat = [0.0f32; FEAT_STRIDE];
+
+    for_each_block_features(dom, skipper, ctx, |feat, sb| {
+        for (col, &val) in batch.cols.iter_mut().zip(feat.iter()) {
+            col[lane] = val;
+        }
+        out.push(sb);
+        lane += 1;
+        if lane == 8 {
+            let res = predict_posterior_batch8(&batch);
+            let base = out.len() - 8;
+            for k in 0..8 {
+                out[base + k].post = res[k].0;
+                out[base + k].logit = res[k].1;
+            }
+            lane = 0;
+        }
+    });
+
+    if lane > 0 {
+        let base = out.len() - lane;
+        for k in 0..lane {
+            for (dst, col) in single_feat[..NUM_FEATURES].iter_mut().zip(&batch.cols) {
+                *dst = col[k];
+            }
+            let (p, z) = predict_posterior(&single_feat);
+            out[base + k].post = p;
+            out[base + k].logit = z;
+        }
     }
     out
 }

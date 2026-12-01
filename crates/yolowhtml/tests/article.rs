@@ -247,3 +247,64 @@ fn a_section_name_in_h1_is_not_taken_for_the_headline() {
     assert!(!out.contains("another news item"), "{out}");
     assert!(!out.contains("Asia"), "{out}");
 }
+
+#[test]
+fn non_p_article_prose_inside_block_acting_span_is_kept() {
+    // 类似 AppleInsider 老模板：正文不用 `<p>`，直接放在包含块级子元素 `<div>` 的 `<span>` 中并以 `<br><br>` 分段
+    let html = format!(
+        "<html><head><title>Laptop Review</title>{ARTICLE_LD}</head><body>\
+         <div class=\"article\"><h1>Laptop Review</h1>\
+         <p class=\"byline\">By Staff Writer</p>\
+         <span><span class=\"leader\">Welcome to our in-depth review of the new flagship laptop that improves keyboard travel and thermal design.<br></span><br>\
+         <div align=\"center\"><img src=\"/photo.jpg\" alt=\"Laptop\"></div><br><br>\
+         After two full weeks of testing workloads from video editing to Rust compilation, the sustained performance numbers are remarkably consistent.<br><br>\
+         Battery endurance also rose substantially, delivering over eleven hours of real mixed usage on a single charge without throttling.</span>\
+         </div></body></html>"
+    );
+    let out = md(&html);
+    assert!(out.contains("Welcome to our in-depth review"), "{out}");
+    assert!(out.contains("sustained performance numbers"), "{out}");
+    assert!(out.contains("eleven hours of real mixed usage"), "{out}");
+}
+
+#[test]
+fn oversized_comments_container_inside_content_wrapper_is_dropped() {
+    // 类似 MacRumors：文章与超长 `#commentsContainer` 同处 `<div id="content">` 下，评论总字数远超正文
+    let many_comments: String = (0..25)
+        .map(|i| {
+            format!(
+                "<div class=\"comment\"><p>Reader comment {i}: I completely disagree with the rumored release schedule and think they should wait until autumn next year.</p></div>"
+            )
+        })
+        .collect();
+    let html = format!(
+        "<html><head><title>Council approves budget</title>{ARTICLE_LD}</head><body>\
+         <div id=\"content\"><div class=\"wrapper\">\
+         <div class=\"article\"><h1>Council approves budget</h1><div class=\"story-body\">{BODY}</div></div>\
+         <div id=\"commentsContainer\"><div id=\"comments\"><h2>Top Rated Comments</h2>{many_comments}</div></div>\
+         </div></div></body></html>"
+    );
+    let out = md(&html);
+    assert!(
+        out.contains("The city council approved the new budget"),
+        "{out}"
+    );
+    assert!(out.contains("The budget takes effect in January"), "{out}");
+    assert!(!out.contains("Reader comment 0"), "{out}");
+    assert!(!out.contains("Top Rated Comments"), "{out}");
+}
+
+#[test]
+fn many_br_inside_single_paragraph_stays_linear_and_keeps_text() {
+    // 回归：单 `<p>` 内含大量 `<br>` 且以 `...` 结尾时，导语去重不应退化为二次复杂度或自匹配误删
+    let lines: String = (0..400)
+        .map(|i| format!("Line {i} of a long transcript discussing municipal transit and public libraries.<br>"))
+        .collect();
+    let html = format!(
+        "<html><head><title>Transcript</title></head><body><main><h1>Transcript</h1>\
+         <p>{lines}Continued in next session...</p></main></body></html>"
+    );
+    let out = md(&html);
+    assert!(out.contains("Line 0 of a long transcript"), "{out}");
+    assert!(out.contains("Line 399 of a long transcript"), "{out}");
+}

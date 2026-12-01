@@ -72,8 +72,22 @@ pub(super) fn tokenize(src: &str, tb: &mut Builder<'_>) {
                 let next = tb.start_tag(t.name, t.self_closing);
                 pos = t.end;
                 if next != Next::Data {
-                    let name = src[t.name.0..t.name.1].to_ascii_lowercase();
-                    pos = raw_text(src, pos, &name, next, tb);
+                    let raw = &b[t.name.0..t.name.1];
+                    if raw.len() <= 16 {
+                        let mut buf = [0u8; 16];
+                        for (dst, &ch) in buf.iter_mut().zip(raw) {
+                            *dst = ch.to_ascii_lowercase();
+                        }
+                        if let Ok(name) = std::str::from_utf8(&buf[..raw.len()]) {
+                            pos = raw_text(src, pos, name, next, tb);
+                        } else {
+                            let name = src[t.name.0..t.name.1].to_ascii_lowercase();
+                            pos = raw_text(src, pos, &name, next, tb);
+                        }
+                    } else {
+                        let name = src[t.name.0..t.name.1].to_ascii_lowercase();
+                        pos = raw_text(src, pos, &name, next, tb);
+                    }
                 }
                 text_start = pos;
             }

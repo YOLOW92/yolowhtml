@@ -47,6 +47,9 @@ pub(crate) fn is_hidden(node: &NodeR<'_>) -> bool {
     let Some(el) = element(node) else {
         return false;
     };
+    if !el.has_attrs() {
+        return false;
+    }
     // 每个元素都要查：一次遍历属性，不按名字查三遍
     let (mut aria, mut style, mut cloaked) = (None, None, false);
     for (name, value) in el.attrs() {
@@ -170,40 +173,122 @@ pub(crate) fn is_zero_width(c: char) -> bool {
     matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}')
 }
 
-/// 非空白字符数。纯 ASCII 文本（绝大多数）按字节数，不逐个解码字符。
-pub(crate) fn count_non_whitespace(s: &str) -> usize {
-    // 一遍按字节查表：ASCII 空白和 UTF-8 续字节不计，其余字节各是一个非空白字符的开头；
-    // 可能是 Unicode 空白（U+0085、U+00A0、U+1680、U+2000–U+205F、U+3000）的首字节才解码判断。
-    // 和 `s.chars().filter(|c| !c.is_whitespace()).count()` 结果相同，测试里穷举了所有字符。
-    const CLASS: [u8; 256] = {
-        let mut t = [0u8; 256];
-        let mut i = 0x80;
-        while i < 0xC0 {
-            t[i] = 1;
-            i += 1;
-        }
-        t[b' ' as usize] = 1;
-        t[b'\t' as usize] = 1;
-        t[b'\n' as usize] = 1;
-        t[0x0b] = 1;
-        t[0x0c] = 1;
-        t[b'\r' as usize] = 1;
-        t[0xC2] = 2;
-        t[0xE1] = 2;
-        t[0xE2] = 2;
-        t[0xE3] = 2;
-        t
-    };
-    let b = s.as_bytes();
-    let mut n = 0;
-    for (i, &x) in b.iter().enumerate() {
-        match CLASS[x as usize] {
+const NON_WS_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0x80;
+    while i < 0xC0 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b' ' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[0x0b] = 1;
+    t[0x0c] = 1;
+    t[b'\r' as usize] = 1;
+    t[0xC2] = 2;
+    t[0xE1] = 2;
+    t[0xE2] = 2;
+    t[0xE3] = 2;
+    t
+};
+
+#[inline(always)]
+fn count_non_ws_scalar(s: &str, b: &[u8], mut i: usize, end: usize) -> usize {
+    let mut n = 0usize;
+    while i < end {
+        // SAFETY: `i < end <= b.len()`, `s` is valid UTF-8 and class 2 only matches UTF-8 lead bytes.
+        match NON_WS_CLASS[b[i] as usize] {
             0 => n += 1,
             1 => {}
             _ => n += usize::from(!s[i..].chars().next().is_some_and(char::is_whitespace)),
         }
+        i += 1;
     }
     n
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_non_ws_avx2(s: &str, limit: usize) -> usize {
+    use std::arch::x86_64::*;
+
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut n = 0usize;
+    let mut i = 0usize;
+
+    let v20 = _mm256_set1_epi8(0x20);
+    let v08 = _mm256_set1_epi8(0x08);
+    let v0e = _mm256_set1_epi8(0x0e);
+
+    while i + 32 <= len && n < limit {
+        // SAFETY: `i + 32 <= len == b.len()`, unaligned load of 32 bytes is valid.
+        let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>()) };
+        let gt20 = _mm256_cmpgt_epi8(v, v20);
+        let is_sp = _mm256_cmpeq_epi8(v, v20);
+        let is_ctl_ws = _mm256_and_si256(_mm256_cmpgt_epi8(v, v08), _mm256_cmpgt_epi8(v0e, v));
+        let ok = _mm256_or_si256(gt20, _mm256_or_si256(is_sp, is_ctl_ws));
+        if _mm256_movemask_epi8(ok) == -1i32 {
+            n += (_mm256_movemask_epi8(gt20) as u32).count_ones() as usize;
+        } else {
+            n += count_non_ws_scalar(s, b, i, i + 32);
+        }
+        i += 32;
+    }
+    if n < limit && i < len {
+        n += count_non_ws_swar_tail(s, b, i, limit - n);
+    }
+    n
+}
+
+/// 无跨通道借位的 8 字节 SWAR 快速计数（处理剩余尾部或非 AVX2 平台）。
+fn count_non_ws_swar_tail(s: &str, b: &[u8], mut i: usize, limit: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const SP: u64 = 0x2020_2020_2020_2020;
+
+    let len = b.len();
+    let mut n = 0usize;
+    while i + 8 <= len && n < limit {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b[i..i + 8]);
+        let x = u64::from_le_bytes(w);
+        // 全在 [0x20..=0x7F] 时：用 `eq | HIGH` 隔离每字节高位再减 `ONES`，彻底杜绝跨字节借位
+        // （旧实现 `eq - ONES` 在 `" !"` 即 `0x20, 0x21` 处会借位误把 `'!'` 计为空白）。
+        if (x & HIGH) == 0 && (x.wrapping_sub(SP) & !x & HIGH) == 0 {
+            let eq = x ^ SP;
+            let sp_bits = !(eq | HIGH).wrapping_sub(ONES) & HIGH;
+            n += 8 - sp_bits.count_ones() as usize;
+        } else {
+            n += count_non_ws_scalar(s, b, i, i + 8);
+        }
+        i += 8;
+    }
+    if n < limit && i < len {
+        n += count_non_ws_scalar(s, b, i, len);
+    }
+    n
+}
+
+/// 非空白字符数。在 x86_64 AVX2 下走 32 字节 SIMD 快速路径，其余走无借位 8 字节 SWAR 路径。
+pub(crate) fn count_non_whitespace(s: &str) -> usize {
+    count_non_whitespace_up_to(s, usize::MAX)
+}
+
+/// 非空白字符数，累计达到 `limit` 后按块早停（用于 `text_chars_up_to` 等阈值判定）。
+pub(crate) fn count_non_whitespace_up_to(s: &str, limit: usize) -> usize {
+    if limit == 0 || s.is_empty() {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if s.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime feature check confirmed AVX2 support.
+            return unsafe { count_non_ws_avx2(s, limit) };
+        }
+    }
+    count_non_ws_swar_tail(s, s.as_bytes(), 0, limit)
 }
 
 /// 把空白折叠成单个空格，去掉零宽字符，`&nbsp;` 视为普通空格。
@@ -290,6 +375,46 @@ mod tests {
             for s in [c.to_string(), format!("a{c} b\u{a0}{c}\n")] {
                 assert_eq!(super::count_non_whitespace(&s), reference(&s), "{:?}", c);
             }
+        }
+        // 显式覆盖 8 字节 SWAR 与 32 字节 AVX2 热路径：尤其 `" !"` / `" !!"`（0x20, 0x21）借位边界
+        let tricky = [
+            " !aaaaaa",
+            " !!aaaaa",
+            " ! ! ! !",
+            " !important; color: red; !important; !!!!!!! ",
+            "a !b c\td\ne\x0bf\x0cg\rh\x00i\x1fj\x7fk",
+            "                                !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+            "hello world ! how are you doing today ? 12345 !important \n\t\r\x0b\x0c end!",
+        ];
+        for s in tricky {
+            assert_eq!(
+                super::count_non_whitespace(s),
+                reference(s),
+                "mismatch on {s:?}"
+            );
+            assert_eq!(
+                super::count_non_ws_swar_tail(s, s.as_bytes(), 0, usize::MAX),
+                reference(s),
+                "swar mismatch on {s:?}"
+            );
+        }
+        // 穷举所有 128×128 ASCII 字节对在 8 字节与 32 字节块中的 SWAR / AVX2 等价性
+        for a in 0u8..128 {
+            let mut line = String::with_capacity(256);
+            for b in 0u8..128 {
+                line.push(a as char);
+                line.push(b as char);
+            }
+            assert_eq!(
+                super::count_non_whitespace(&line),
+                reference(&line),
+                "ascii pair row {a:#x}"
+            );
+            assert_eq!(
+                super::count_non_ws_swar_tail(&line, line.as_bytes(), 0, usize::MAX),
+                reference(&line),
+                "swar ascii pair row {a:#x}"
+            );
         }
     }
 }

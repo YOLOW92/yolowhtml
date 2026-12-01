@@ -464,12 +464,18 @@ pub(super) static AC_BANNER: LazyLock<AhoCorasick> = LazyLock::new(|| {
 
 /// 属性值命中了哪些分组。
 pub(super) fn cue_bits(v: &str) -> u8 {
+    if v.len() < 4 || !AC_CUES.is_match(v) {
+        return 0;
+    }
     AC_CUES
         .find_overlapping_iter(v)
         .fold(0, |acc, m| acc | CUES[m.pattern().as_usize()].1)
 }
 
 pub(super) fn is_date_candidate(el: &yolowhtml_dom::Element<'_>) -> bool {
+    if !el.has_attrs() {
+        return false;
+    }
     let (mut first, mut itemprop, mut class, mut id) = (None, None, 0u8, 0u8);
     for (k, v) in el.attrs() {
         match k {
@@ -498,10 +504,11 @@ pub(super) fn is_date_candidate(el: &yolowhtml_dom::Element<'_>) -> bool {
 /// "今日日期"栏（class/id 带 edition、today、current-date）：显示的是访问当天，不是发布日期（自研规则）。
 pub(super) fn is_banner(node: &NodeR<'_>, el: &yolowhtml_dom::Element<'_>) -> bool {
     let named = |e: &yolowhtml_dom::Element<'_>| {
-        [e.attr("class"), e.attr("id")]
-            .into_iter()
-            .flatten()
-            .any(|v| AC_BANNER.is_match(v))
+        e.has_attrs()
+            && [e.attr("class"), e.attr("id")]
+                .into_iter()
+                .flatten()
+                .any(|v| AC_BANNER.is_match(v))
     };
     named(el)
         || node
@@ -532,7 +539,7 @@ pub(super) fn pruned(tag: Tag, el: &yolowhtml_dom::Element<'_>) -> bool {
         | Tag::Track
         | Tag::Video => true,
         Tag::Other => el.name() == "rdf",
-        Tag::Div => matches!(el.attr("id"), Some("wm-ipp-base" | "wm-ipp")),
+        Tag::Div => el.has_attrs() && matches!(el.attr("id"), Some("wm-ipp-base" | "wm-ipp")),
         _ => false,
     }
 }

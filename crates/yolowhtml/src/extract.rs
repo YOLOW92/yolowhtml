@@ -1,3 +1,4 @@
+// file-length-ok: 单一职责 Skipper 跳过规则与可见统计缓存模块（v0.1.3 基线已 1000 行）
 //! 只取正文时的跳过规则：去掉导航、页眉页脚、侧边栏、链接密集块这类页面框架。
 
 use std::cell::{Cell, OnceCell};
@@ -117,11 +118,12 @@ pub(crate) struct Scratch {
 }
 
 /// 子树里可见文字的统计，只排除硬跳过的内容。构造 Skipper 时自底向上一次算好。
+/// 紧致 32 字节（恰好半条缓存行，输入上限 `MAX_INPUT_LEN = 1 GiB < u32::MAX`）。
 #[derive(Default, Clone, Copy)]
 struct Visible {
-    chars: usize,
-    link_chars: usize,
-    links: usize,
+    chars: u32,
+    link_chars: u32,
+    links: u32,
     /// 子树内可见元素标签数（含自身；供 CETD 文本密度 C_v / T_v 使用）。
     tags: u32,
     images: u32,
@@ -154,30 +156,61 @@ const LINK_BLOCK_MAX_AVG_CHARS: f64 = 20.0;
 
 /// "Skip to content"、"Jump to content" 这类页内跳转链接。
 fn is_skip_link(node: &NodeR<'_>, el: Element<'_>) -> bool {
-    if !el
-        .attr("href")
-        .is_some_and(|h| h.trim_start().starts_with('#'))
+    if !el.has_attrs()
+        || !el
+            .attr("href")
+            .is_some_and(|h| h.trim_start().starts_with('#'))
     {
         return false;
     }
     if token_class(el) & JUMP != 0 {
         return true;
     }
-    let text: String = node
-        .descendants()
-        .filter_map(|d| d.as_text().map(|t| t.to_lowercase()))
-        .collect();
-    let text = text.trim_start();
+    // 最长匹配前缀 "skip navigation" 为 15 字节（中文 "跳转到" 9 字节），用栈缓冲零堆分配收集前缀。
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    let mut started = false;
+    'outer: for d in node.descendants() {
+        let Some(t) = d.as_text() else { continue };
+        for c in t.chars() {
+            if !started {
+                if c.is_whitespace() {
+                    continue;
+                }
+                // 快速否决绝大多数锚点链接（如 Wikipedia `[1]`、章节号等）
+                if !matches!(c, 's' | 'S' | 'j' | 'J' | '跳') {
+                    return false;
+                }
+                started = true;
+            }
+            if c.is_ascii() {
+                buf[len] = (c as u8).to_ascii_lowercase();
+                len += 1;
+            } else {
+                let mut enc = [0u8; 4];
+                let s = c.encode_utf8(&mut enc);
+                if len + s.len() > buf.len() {
+                    break 'outer;
+                }
+                buf[len..len + s.len()].copy_from_slice(s.as_bytes());
+                len += s.len();
+            }
+            if len >= 16 {
+                break 'outer;
+            }
+        }
+    }
+    let prefix = &buf[..len];
     [
-        "skip to",
-        "skip navigation",
-        "jump to",
-        "跳到",
-        "跳转到",
-        "跳至",
+        b"skip to".as_slice(),
+        b"skip navigation".as_slice(),
+        b"jump to".as_slice(),
+        "跳到".as_bytes(),
+        "跳转到".as_bytes(),
+        "跳至".as_bytes(),
     ]
     .iter()
-    .any(|p| text.starts_with(p))
+    .any(|p| prefix.starts_with(p))
 }
 
 fn is_hard_skip(node: &NodeR<'_>) -> bool {
@@ -331,7 +364,7 @@ fn compute(
             if let Some(t) = child.as_text() {
                 if only_main {
                     let k = crate::dom::count_non_whitespace(t);
-                    v.chars += k;
+                    v.chars = v.chars.saturating_add(k as u32);
                     text_counts[child.id().index()] = k.min(UNCOUNTED_TEXT as usize - 1) as u32;
                 }
                 continue;
@@ -341,21 +374,25 @@ fn compute(
             block |= is_block_tag(tag) || has_block[c];
             if only_main {
                 let cv = visible[c];
-                v.chars += cv.chars;
-                v.tags += cv.tags;
-                v.images += cv.images + u32::from(tag == Tag::Img);
+                v.chars = v.chars.saturating_add(cv.chars);
+                v.tags = v.tags.saturating_add(cv.tags);
+                v.images = v
+                    .images
+                    .saturating_add(cv.images + u32::from(tag == Tag::Img));
                 if tag == Tag::A {
-                    v.link_chars += cv.chars;
-                    v.links += 1;
-                    v.img_links += u32::from(cv.images > 0);
-                    v.text_links += u32::from(cv.chars > 0);
-                    v.short_links += u32::from(cv.chars > 0 && cv.chars < 10);
+                    v.link_chars = v.link_chars.saturating_add(cv.chars);
+                    v.links = v.links.saturating_add(1);
+                    v.img_links = v.img_links.saturating_add(u32::from(cv.images > 0));
+                    v.text_links = v.text_links.saturating_add(u32::from(cv.chars > 0));
+                    v.short_links = v
+                        .short_links
+                        .saturating_add(u32::from(cv.chars > 0 && cv.chars < 10));
                 } else {
-                    v.link_chars += cv.link_chars;
-                    v.links += cv.links;
-                    v.img_links += cv.img_links;
-                    v.text_links += cv.text_links;
-                    v.short_links += cv.short_links;
+                    v.link_chars = v.link_chars.saturating_add(cv.link_chars);
+                    v.links = v.links.saturating_add(cv.links);
+                    v.img_links = v.img_links.saturating_add(cv.img_links);
+                    v.text_links = v.text_links.saturating_add(cv.text_links);
+                    v.short_links = v.short_links.saturating_add(cv.short_links);
                 }
             }
         }
@@ -385,7 +422,9 @@ impl Skipper {
             std::mem::take(&mut scratch.text_counts),
             std::mem::take(&mut scratch.order),
         );
-        let total = visible.get(body.id().index()).map_or(0, |v| v.chars);
+        let total = visible
+            .get(body.id().index())
+            .map_or(0, |v| v.chars as usize);
         let outline_spare = Cell::new(Some(std::mem::take(&mut scratch.outline)));
         let n = html.len();
         let mut cache = std::mem::take(&mut scratch.cache);
@@ -494,6 +533,9 @@ impl Skipper {
 
     /// 节点 class/id 的分类，带缓存。
     fn classes(&self, node: &NodeR<'_>, el: Element<'_>) -> u8 {
+        if !el.has_attrs() {
+            return 0;
+        }
         let cell = &self.classes[node.id().index()];
         let c = cell.get();
         if c != UNKNOWN {
@@ -526,11 +568,14 @@ impl Skipper {
         c
     }
 
-    /// 元素的 class/id 特征位（见 [`crate::features`]），带缓存；文本节点为 0。
+    /// 元素的 class/id 特征位（见 [`crate::features`]），带缓存；文本或无属性元素为 0。
     pub(crate) fn features(&self, node: &NodeR<'_>) -> u32 {
         let Some(el) = node.as_element() else {
             return 0;
         };
+        if !el.has_attrs() {
+            return 0;
+        }
         let cell = &self.features[node.id().index()];
         let f = cell.get();
         if f != u32::MAX {
@@ -574,7 +619,7 @@ impl Skipper {
     pub(crate) fn content_chars(&self, node: &NodeR<'_>) -> usize {
         self.visible
             .get(node.id().index())
-            .map_or(0, |v| v.chars.saturating_sub(v.link_chars))
+            .map_or(0, |v| v.chars.saturating_sub(v.link_chars) as usize)
     }
 
     /// 页面可见文字的总字符数（只排除硬跳过的内容）。
@@ -672,7 +717,7 @@ impl Skipper {
             .get(node.id().index())
             .copied()
             .unwrap_or_default();
-        self.strict && vis.chars.saturating_sub(vis.link_chars) <= self.strict_max_chars
+        self.strict && (vis.chars.saturating_sub(vis.link_chars) as usize) <= self.strict_max_chars
     }
 
     /// 子树里（不含自身）有没有块级元素。
@@ -728,18 +773,20 @@ impl Skipper {
             }
         }
         let (mut class_attr, mut id_attr, mut role_attr) = (None, None, None);
-        for (name, value) in el.attrs() {
-            match name {
-                "class" => {
-                    class_attr.get_or_insert(value);
+        if el.has_attrs() {
+            for (name, value) in el.attrs() {
+                match name {
+                    "class" => {
+                        class_attr.get_or_insert(value);
+                    }
+                    "id" => {
+                        id_attr.get_or_insert(value);
+                    }
+                    "role" => {
+                        role_attr.get_or_insert(value);
+                    }
+                    _ => {}
                 }
-                "id" => {
-                    id_attr.get_or_insert(value);
-                }
-                "role" => {
-                    role_attr.get_or_insert(value);
-                }
-                _ => {}
             }
         }
         if class_attr.is_some_and(crate::classes::is_visually_hidden_class) {
@@ -791,6 +838,13 @@ impl Skipper {
                 Some("article: cleaned tag")
             } else if crate::article::link_dense(node, self) {
                 Some("article: link dense")
+            } else if crate::article::is_strict_comment_container(
+                node,
+                tag,
+                self.classes_with_attrs(node, tag, class_attr, id_attr),
+                self.features(node),
+            ) {
+                Some("article: comments container")
             } else {
                 None
             };
@@ -812,7 +866,7 @@ impl Skipper {
             .get(node.id().index())
             .copied()
             .unwrap_or_default();
-        if vis.chars >= self.protect_chars {
+        if (vis.chars as usize) >= self.protect_chars {
             return Ok(None);
         }
         if !strict
@@ -820,18 +874,18 @@ impl Skipper {
             && id_attr.is_none()
             && role_attr.is_none()
             && tag != Tag::Header
-            && vis.links < LINK_BLOCK_MIN_LINKS
+            && (vis.links as usize) < LINK_BLOCK_MIN_LINKS
         {
             return Ok(None);
         }
-        let dense = vis.links >= LINK_BLOCK_MIN_LINKS
+        let dense = (vis.links as usize) >= LINK_BLOCK_MIN_LINKS
             && vis.link_chars as f64 >= vis.chars as f64 * LINK_BLOCK_MIN_SHARE;
         // 链接文字长（整句标题）或者带图的链接列表是内容卡片，首页和列表页上要留着；
         // 文章模式里它们是指向别的文章的推荐，不是这篇文章的正文
         let link_block = dense
             && (strict
                 || ((vis.link_chars as f64 / vis.links as f64) <= LINK_BLOCK_MAX_AVG_CHARS
-                    && (vis.img_links as usize) * 2 < vis.links));
+                    && vis.img_links * 2 < vis.links));
         // <main> 里的链接列表多半是内容本身（目录页、相册、分类列表），<article> 里的是文章的
         // 标签、分类、目录，都不当菜单删。`role="main"` 常标在整页的外层容器上，只在放宽规则时
         // 才这样对待（文档首页的目录）
@@ -901,7 +955,9 @@ impl Skipper {
 
     /// 元素自身的可见文字数（只算未被硬跳过的部分；只取正文时才有）。
     pub(crate) fn visible_chars(&self, node: &NodeR<'_>) -> usize {
-        self.visible.get(node.id().index()).map_or(0, |v| v.chars)
+        self.visible
+            .get(node.id().index())
+            .map_or(0, |v| v.chars as usize)
     }
 
     /// 链接统计：（有文字的链接数，其中短链接数，子树里的图片数）。
@@ -925,7 +981,7 @@ impl Skipper {
             .get(node.id().index())
             .copied()
             .unwrap_or_default();
-        (v.chars, v.link_chars, v.links)
+        (v.chars as usize, v.link_chars as usize, v.links as usize)
     }
 
     /// 子树可见元素标签数（CETD 分母 T_v，至少为 1）。

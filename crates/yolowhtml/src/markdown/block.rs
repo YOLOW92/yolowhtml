@@ -336,42 +336,55 @@ impl Renderer<'_> {
         // 单元格内部按"扁平"方式渲染：内层 table 只透传文字，不再展开成子表。
         // 排版型页面常出现几十层嵌套 table（真实样本最深 27 层、241 个 table），
         // 若每层都完整展开，外层单元格会把内层子树重复渲染一次，代价随深度指数增长。
-        let cells: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| {
-                row.children()
-                    .filter(|c| matches!(tag(c), Some("td" | "th")))
-                    .map(|c| {
-                        let cell = single_line(
-                            &join_blocks(&self.as_flat().blocks_of(c)).replace("  \n", " "),
-                        );
-                        unescape_block_start(&cell).replace('|', "\\|")
-                    })
-                    .collect()
-            })
-            .filter(|r: &Vec<String>| !r.is_empty())
-            .collect();
-        let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
+        let flat = self.as_flat();
+        let mut cell_blocks: Vec<Block> = Vec::new();
+        let mut cells: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+        let mut cols = 0usize;
+        for row in &rows {
+            let mut r_cells: Vec<String> = Vec::new();
+            for c in row.children() {
+                if !matches!(c.tag(), Some(Tag::Td | Tag::Th)) {
+                    continue;
+                }
+                cell_blocks.clear();
+                flat.blocks_into(c, &mut cell_blocks);
+                let mut cell = String::new();
+                for b in &cell_blocks {
+                    let trimmed = b.text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !cell.is_empty() {
+                        cell.push(' ');
+                    }
+                    push_single_line(trimmed, &mut cell);
+                }
+                let cell = unescape_block_start_owned(cell);
+                let cell = if cell.as_bytes().contains(&b'|') {
+                    cell.replace('|', "\\|")
+                } else {
+                    cell
+                };
+                r_cells.push(cell);
+            }
+            if !r_cells.is_empty() {
+                cols = cols.max(r_cells.len());
+                cells.push(r_cells);
+            }
+        }
         // 单行或单列的表格基本是排版用的，不当数据表
         if cells.len() < 2 || cols < 2 {
-            self.as_flat().blocks_into(node, out);
+            flat.blocks_into(node, out);
             return;
         }
-        let fmt_row = |r: &Vec<String>| {
-            let mut s = String::from("|");
-            for i in 0..cols {
-                s.push(' ');
-                s.push_str(r.get(i).map(String::as_str).unwrap_or(""));
-                s.push_str(" |");
-            }
-            s
-        };
         // `<caption>` 是表格的标题（HTML 标准 §4.9.2），GFM 表格没有标题行，放在表格前面一段
         if let Some(caption) = node
             .children()
-            .find(|c| tag(c) == Some("caption") && !self.skip(c))
+            .find(|c| c.tag() == Some(Tag::Caption) && !self.skip(c))
         {
-            let text = single_line(&join_blocks(&self.as_flat().blocks_of(caption)));
+            cell_blocks.clear();
+            flat.blocks_into(caption, &mut cell_blocks);
+            let text = single_line(&join_blocks(&cell_blocks));
             if !text.is_empty() {
                 out.push(Block {
                     kind: Kind::Para,
@@ -379,12 +392,30 @@ impl Renderer<'_> {
                 });
             }
         }
-        let mut lines = vec![fmt_row(&cells[0])];
-        lines.push(format!("|{}", " --- |".repeat(cols)));
-        lines.extend(cells[1..].iter().map(fmt_row));
+        let est_cap = (cells.len() + 1) * (cols * 8 + 4);
+        let mut text = String::with_capacity(est_cap);
+        let push_row = |r: &[String], dst: &mut String| {
+            dst.push('|');
+            for i in 0..cols {
+                dst.push(' ');
+                if let Some(s) = r.get(i) {
+                    dst.push_str(s);
+                }
+                dst.push_str(" |");
+            }
+        };
+        push_row(&cells[0], &mut text);
+        text.push_str("\n|");
+        for _ in 0..cols {
+            text.push_str(" --- |");
+        }
+        for r in &cells[1..] {
+            text.push('\n');
+            push_row(r, &mut text);
+        }
         out.push(Block {
             kind: Kind::Other,
-            text: lines.join("\n"),
+            text,
         });
     }
 }
@@ -438,16 +469,20 @@ pub(super) fn is_lang_name(s: &str) -> bool {
 /// 一段行内内容收成段落。行内的换行来自 `<br>`，写成硬换行（行尾两个空格，看不见，不添噪声）；
 /// 每行开头像块级标记（`# `、`- `、`1. `、`> `…）的转义掉，免得被当成标题、列表、引用。
 pub(super) fn flush_paragraph(buf: &mut String, blocks: &mut Vec<Block>) {
-    let mut text = String::new();
+    if buf.is_empty() {
+        return;
+    }
+    let mut text = String::with_capacity(buf.len());
     for line in buf.split('\n') {
-        if line.split_whitespace().next().is_none() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         if !text.is_empty() {
             text.push_str("  \n");
         }
         let start = text.len();
-        push_single_line(line, &mut text);
+        push_single_line(trimmed, &mut text);
         escape_block_start(&mut text, start);
     }
     buf.clear();

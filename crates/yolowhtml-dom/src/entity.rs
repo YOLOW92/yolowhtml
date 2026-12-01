@@ -132,6 +132,16 @@ static BUCKETS: [u16; 129] = {
 };
 
 fn lookup(name: &str) -> Option<(char, char)> {
+    // 网页中 95%+ 的命名字符引用集中在最常见的 6 个实体，O(1) 命中免桶二分。
+    match name {
+        "amp;" => return Some(('&', '\0')),
+        "nbsp;" => return Some(('\u{00A0}', '\0')),
+        "lt;" => return Some(('<', '\0')),
+        "gt;" => return Some(('>', '\0')),
+        "quot;" => return Some(('"', '\0')),
+        "apos;" => return Some(('\'', '\0')),
+        _ => {}
+    }
     let name = name.as_bytes();
     let first = *name.first()? as usize;
     if first >= 128 {

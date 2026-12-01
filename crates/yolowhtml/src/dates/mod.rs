@@ -167,9 +167,10 @@ fn dmy(day: u32, month: u32, year: i32) -> Option<Date> {
 
 /// 去掉 `<script>`、`<style>`、`<svg>` 的内容和注释后的源码，给后面几步的整页文本模式用：
 /// 平均只剩原来的四成，脚本里的版本号、时间戳也不会混进候选（自研）。
-fn strip_heavy(source: &str) -> String {
+/// 当页面不含上述重标签时零拷贝直接借用 `source`，同时省去重复的全页扫描。
+fn strip_heavy(source: &str) -> std::borrow::Cow<'_, str> {
     let b = source.as_bytes();
-    let mut out = String::with_capacity(source.len() / 2);
+    let mut out: Option<String> = None;
     let mut last = 0;
     let mut i = 0;
     let lower_starts = |at: usize, pat: &[u8]| {
@@ -192,7 +193,8 @@ fn strip_heavy(source: &str) -> String {
             i = at + 1;
             continue;
         };
-        out.push_str(&source[last..at]);
+        let buf = out.get_or_insert_with(|| String::with_capacity(source.len() / 2));
+        buf.push_str(&source[last..at]);
         let mut j = at + 4;
         let end = loop {
             match memchr_lt_or(&b[j..], close[0]) {
@@ -210,12 +212,17 @@ fn strip_heavy(source: &str) -> String {
         } else {
             end
         };
-        out.push(' ');
+        buf.push(' ');
         last = end;
         i = end;
     }
-    out.push_str(&source[last..]);
-    out
+    match out {
+        None => std::borrow::Cow::Borrowed(source),
+        Some(mut buf) => {
+            buf.push_str(&source[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+    }
 }
 
 fn memchr_lt(b: &[u8]) -> Option<usize> {
@@ -318,8 +325,15 @@ fn collect_body<'a>(html: &'a Html<'a>) -> Body<'a> {
                 )
             }) {
                 let t = t.trim();
-                if t.len() > MIN_SEGMENT && t.len() < MAX_SEGMENT * 4 {
-                    let n = t.chars().count();
+                if t.len() > MIN_SEGMENT
+                    && t.len() < MAX_SEGMENT * 4
+                    && t.bytes().filter(u8::is_ascii_digit).take(4).count() >= 4
+                {
+                    let n = if t.is_ascii() {
+                        t.len()
+                    } else {
+                        t.chars().count()
+                    };
                     if n > MIN_SEGMENT && n < MAX_SEGMENT {
                         b.free_text.push(t);
                     }
@@ -366,8 +380,9 @@ fn run<'a>(
     let body = || body.get_or_init(|| collect_body(html));
     let collect_ns = collect_start.elapsed().as_nanos() as u64;
     let effective_url = || url.map(str::to_string).or_else(|| head().canonical.clone());
-    let lite = std::cell::OnceCell::new();
-    let lite = || lite.get_or_init(|| strip_heavy(source)).as_str();
+    let lite_cell: std::cell::OnceCell<std::borrow::Cow<'_, str>> = std::cell::OnceCell::new();
+    let lite_cow = || lite_cell.get_or_init(|| strip_heavy(source));
+    let lite = || lite_cow().as_ref();
     let free = || {
         let mut reference = None;
         for seg in &body().free_text {
@@ -405,7 +420,11 @@ fn run<'a>(
         ("phrases", &|| idiosyncrasies(lite(), &b)),
         ("free text", &free),
         ("page", &|| {
-            search_page(lite(), &b).or_else(|| search_page(source, &b))
+            let cow = lite_cow();
+            search_page(cow.as_ref(), &b).or_else(|| match cow {
+                std::borrow::Cow::Owned(_) => search_page(source, &b),
+                std::borrow::Cow::Borrowed(_) => None,
+            })
         }),
     ];
     match trace {

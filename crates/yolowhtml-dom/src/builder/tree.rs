@@ -234,6 +234,14 @@ impl<'a> Builder<'a> {
     pub(super) fn create_ns(&mut self, tag: Tag, name: (usize, usize), ns: Namespace) -> u32 {
         if tag == Tag::Template {
             self.has_template = true;
+            self.has_body_meta = true;
+        } else if self.body != crate::dom::NONE
+            && matches!(
+                tag,
+                Tag::Meta | Tag::Link | Tag::Script | Tag::Title | Tag::Time
+            )
+        {
+            self.has_body_meta = true;
         }
         let name = if tag == Tag::Other {
             self.lower_span(name)

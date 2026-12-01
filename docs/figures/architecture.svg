@@ -56,7 +56,7 @@
   <circle cx="35.0" cy="198" r="2.5" fill="#4f46e5"/>
   <text x="43.0" y="202" class="note">HTML5 implicit tags &amp; scopes</text>
   <circle cx="35.0" cy="222" r="2.5" fill="#4f46e5"/>
-  <text x="43.0" y="226" class="note">Foster parenting &amp; foreign SVG</text>
+  <text x="43.0" y="226" class="note">React Streaming SSR slots</text>
   <circle cx="35.0" cy="246" r="2.5" fill="#4f46e5"/>
   <text x="43.0" y="250" class="note">CSS selectors (:nth-child, :not)</text>
   <line x1="209.2" y1="184.0" x2="221.2" y2="184.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -80,17 +80,17 @@
   <rect x="426.4" y="86" width="187.2" height="48" rx="10" fill="#f0fdfa"/>
   <rect x="426.4" y="124" width="187.2" height="10" fill="#f0fdfa"/>
   <text x="438.4" y="107" class="label-hi" fill="#0d9488">3. Main Content</text>
-  <text x="438.4" y="124" class="kpi-sub">Hybrid Skipper &amp; Arbitration</text>
+  <text x="438.4" y="124" class="kpi-sub">15.9 KiB L1 Two-Stage Model</text>
   <circle cx="441.4" cy="150" r="2.5" fill="#0d9488"/>
-  <text x="449.4" y="154" class="note">Nav/footer/ad/link-wall skipper</text>
+  <text x="449.4" y="154" class="note">122 DOM / 1-WL / CETD feats</text>
   <circle cx="441.4" cy="174" r="2.5" fill="#0d9488"/>
-  <text x="449.4" y="178" class="note">Container vs Readability root</text>
+  <text x="449.4" y="178" class="note">AVX2 8-block oblivious trees</text>
   <circle cx="441.4" cy="198" r="2.5" fill="#0d9488"/>
-  <text x="449.4" y="202" class="note">50% prose share safety guard</text>
+  <text x="449.4" y="202" class="note">RTS + Empirical Bayes Stage-2</text>
   <circle cx="441.4" cy="222" r="2.5" fill="#0d9488"/>
-  <text x="449.4" y="226" class="note">Auto relax: LinkBlocks -&gt; All</text>
+  <text x="449.4" y="226" class="note">Bayes F1 + DOM-LCA Viterbi</text>
   <circle cx="441.4" cy="246" r="2.5" fill="#0d9488"/>
-  <text x="449.4" y="250" class="note">&lt;noscript&gt; &amp; Video fallback</text>
+  <text x="449.4" y="250" class="note">Deterministic safety fallbacks</text>
   <line x1="615.6" y1="184.0" x2="627.6" y2="184.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
   <rect x="629.6" y="86" width="187.2" height="196" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" filter="url(#cardShadow)"/>
   <rect x="629.6" y="86" width="187.2" height="48" rx="10" fill="#ecfdf5"/>
@@ -126,5 +126,5 @@
   <rect x="20" y="298" width="1000" height="54" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
   <text x="38" y="321" class="label-hi">Unified Output: Document</text>
   <text x="215" y="321" class="code">markdown · metadata · barrier · coverage · plain_text · html · links · images · fingerprints</text>
-  <text x="38" y="340" class="panel-sub">#![forbid(unsafe_code)] across both yolowhtml-dom and yolowhtml · Zero-allocation reuse via ProcessWorkspace · Powers PageSift 1.2.7+</text>
+  <text x="38" y="340" class="panel-sub">#![deny(unsafe_op_in_unsafe_fn)] · Runtime-detected AVX2 SIMD + scalar fallback · Zero-allocation ProcessWorkspace reuse</text>
 </svg>

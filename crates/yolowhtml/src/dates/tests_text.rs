@@ -274,3 +274,15 @@ fn table_url_date() {
     let b = bounds();
     check_opt("url_date", CASES, |s| render(url_date(s, &b)));
 }
+
+#[test]
+fn fullwidth_unicode_digits_do_not_panic_in_custom_parse() {
+    let b = bounds();
+    // 曾因 YMD_NO_SEP 使用 Unicode `\d{8}` 匹配全角数字后按字节切片 `[..4]` 触发 UTF-8 边界 panic
+    assert_eq!(custom_parse("更新日：２０２４０１０１", &b), None);
+    assert_eq!(custom_parse("令和２０２４０３０５号", &b), None);
+    assert_eq!(
+        render(custom_parse("Published 20240305", &b)),
+        Some("2024-03-05".to_string())
+    );
+}

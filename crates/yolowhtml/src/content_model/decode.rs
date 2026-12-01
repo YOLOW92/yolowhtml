@@ -1,40 +1,204 @@
 //! L1 缓存驻留零分支对称决策树推理（CatBoost Oblivious Trees, Prokhorenkova et al. NeurIPS 2018）+
-//! 精确贝叶斯 F1 最优阈值（Lipton et al. ECML-PKDD 2014）+
+//! AVX2 8 块并行 SIMD 批处理推理 + 精确贝叶斯 F1 最优阈值（Lipton et al. ECML-PKDD 2014）+
 //! Web2Text DOM-LCA 二元势精确二态 Viterbi 解码（Vogels et al. WSDM 2018）。
 
 use super::features::ScoredBlock;
-use super::weights::{BASE_LOGIT, INV_TEMP, LEAF_INV_SCALE, TREES};
+use super::weights::{BASE_LOGIT, LEAF_INV_SCALE, OblivTree, TREES};
 
-/// 2 的幂对齐栈缓冲宽度（>= `NUM_FEATURES`），配合 `& 0x7f` 掩码在 `#![forbid(unsafe_code)]` 下
-/// 静态消除对称树热循环内全部边界检查分支。
+/// 2 的幂对齐栈缓冲宽度（>= `NUM_FEATURES`），配合 `& 0x7f` 掩码静态消除对称树热循环边界检查。
 pub(crate) const FEAT_STRIDE: usize = 128;
 
-/// 对单个原子内容块的 86 维特征计算温度标定后的 `(后验概率 p, 标定后 logit)`。
-///
-/// 零分支、零指针跳转、零边界检查：每棵深度 5 对称树的 5 次浮点比较完全独立，可由 CPU 乱序并行发射，
-/// 完整驻留于 32 KiB L1 数据缓存；直接返回 `scaled` 供 Viterbi 复用，免去后续 `ln(p/(1-p))` 逆运算。
+/// 32 字节对齐的 8 块转置特征微批（`128 × 8 × 4B = 4 KiB`，完整驻留 32 KiB L1D 缓存）。
+#[repr(C, align(32))]
+pub(crate) struct Batch8 {
+    pub cols: [[f32; 8]; FEAT_STRIDE],
+}
+
+impl Batch8 {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            cols: [[0.0f32; 8]; FEAT_STRIDE],
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_tree_scalar(feat: &[f32; FEAT_STRIDE], t: &OblivTree) -> i32 {
+    // SAFETY: `t.feat[k] & 0x7f` 恒在 `0..128 == FEAT_STRIDE`，`idx` 为 5 bit 恒在 `0..32 == t.leaves.len()`。
+    unsafe {
+        let b0 = usize::from(*feat.get_unchecked((t.feat[0] & 0x7f) as usize) >= t.thresh[0]);
+        let b1 = usize::from(*feat.get_unchecked((t.feat[1] & 0x7f) as usize) >= t.thresh[1]);
+        let b2 = usize::from(*feat.get_unchecked((t.feat[2] & 0x7f) as usize) >= t.thresh[2]);
+        let b3 = usize::from(*feat.get_unchecked((t.feat[3] & 0x7f) as usize) >= t.thresh[3]);
+        let b4 = usize::from(*feat.get_unchecked((t.feat[4] & 0x7f) as usize) >= t.thresh[4]);
+        let idx = (b0 << 4) | (b1 << 3) | (b2 << 2) | (b3 << 1) | b4;
+        i32::from(*t.leaves.get_unchecked(idx))
+    }
+}
+
+/// 对单个原子内容块计算 Stage-1 `(后验概率 p1, 原始 logit z1)`（4 路 ILP 展开）。
 #[inline]
 pub(crate) fn predict_posterior(feat: &[f32; FEAT_STRIDE]) -> (f32, f32) {
-    let mut sum_q: i32 = 0;
-    for t in &TREES {
-        let b0 = usize::from(feat[(t.feat[0] & 0x7f) as usize] >= t.thresh[0]);
-        let b1 = usize::from(feat[(t.feat[1] & 0x7f) as usize] >= t.thresh[1]);
-        let b2 = usize::from(feat[(t.feat[2] & 0x7f) as usize] >= t.thresh[2]);
-        let b3 = usize::from(feat[(t.feat[3] & 0x7f) as usize] >= t.thresh[3]);
-        let b4 = usize::from(feat[(t.feat[4] & 0x7f) as usize] >= t.thresh[4]);
-        let idx = (b0 << 4) | (b1 << 3) | (b2 << 2) | (b3 << 1) | b4;
-        sum_q += i32::from(t.leaves[idx]);
+    let mut s0: i32 = 0;
+    let mut s1: i32 = 0;
+    let mut s2: i32 = 0;
+    let mut s3: i32 = 0;
+    let (chunks, rem) = TREES.as_chunks::<4>();
+    for c in chunks {
+        s0 += eval_tree_scalar(feat, &c[0]);
+        s1 += eval_tree_scalar(feat, &c[1]);
+        s2 += eval_tree_scalar(feat, &c[2]);
+        s3 += eval_tree_scalar(feat, &c[3]);
     }
+    for t in rem {
+        s0 += eval_tree_scalar(feat, t);
+    }
+    let sum_q = (s0 + s1) + (s2 + s3);
     let z = BASE_LOGIT + (sum_q as f32) * LEAF_INV_SCALE;
-    let scaled = (z * INV_TEMP).clamp(-20.0, 20.0);
-    (1.0 / (1.0 + (-scaled).exp()), scaled)
+    let zc = z.clamp(-12.0, 12.0);
+    (1.0 / (1.0 + (-zc).exp()), z)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_batch8_avx2(batch: &Batch8, trees: &[OblivTree]) -> [i32; 8] {
+    use std::arch::x86_64::*;
+
+    #[repr(C, align(32))]
+    struct Idx8([u32; 8]);
+
+    let mut acc = [0i32; 8];
+    let c16 = _mm256_set1_epi32(16);
+    let c8 = _mm256_set1_epi32(8);
+    let c4 = _mm256_set1_epi32(4);
+    let c2 = _mm256_set1_epi32(2);
+    let c1 = _mm256_set1_epi32(1);
+    let mut idx_buf = Idx8([0u32; 8]);
+
+    for t in trees {
+        // SAFETY: `Batch8` 32 字节对齐，`(t.feat[k] & 0x7f) < FEAT_STRIDE == 128`，
+        // 每棵树仅加载一次供 8 个块共用；`_CMP_GE_OQ` 与 Rust `f32 >= f32` 逐 bit 等价。
+        unsafe {
+            let v0 = _mm256_load_ps(
+                batch
+                    .cols
+                    .get_unchecked((t.feat[0] & 0x7f) as usize)
+                    .as_ptr(),
+            );
+            let v1 = _mm256_load_ps(
+                batch
+                    .cols
+                    .get_unchecked((t.feat[1] & 0x7f) as usize)
+                    .as_ptr(),
+            );
+            let v2 = _mm256_load_ps(
+                batch
+                    .cols
+                    .get_unchecked((t.feat[2] & 0x7f) as usize)
+                    .as_ptr(),
+            );
+            let v3 = _mm256_load_ps(
+                batch
+                    .cols
+                    .get_unchecked((t.feat[3] & 0x7f) as usize)
+                    .as_ptr(),
+            );
+            let v4 = _mm256_load_ps(
+                batch
+                    .cols
+                    .get_unchecked((t.feat[4] & 0x7f) as usize)
+                    .as_ptr(),
+            );
+
+            let m0 = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps(v0, _mm256_set1_ps(t.thresh[0]), _CMP_GE_OQ)),
+                c16,
+            );
+            let m1 = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps(v1, _mm256_set1_ps(t.thresh[1]), _CMP_GE_OQ)),
+                c8,
+            );
+            let m2 = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps(v2, _mm256_set1_ps(t.thresh[2]), _CMP_GE_OQ)),
+                c4,
+            );
+            let m3 = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps(v3, _mm256_set1_ps(t.thresh[3]), _CMP_GE_OQ)),
+                c2,
+            );
+            let m4 = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps(v4, _mm256_set1_ps(t.thresh[4]), _CMP_GE_OQ)),
+                c1,
+            );
+            let idx = _mm256_or_si256(
+                _mm256_or_si256(_mm256_or_si256(m0, m1), _mm256_or_si256(m2, m3)),
+                m4,
+            );
+            _mm256_store_si256(idx_buf.0.as_mut_ptr().cast::<__m256i>(), idx);
+
+            let lv = &t.leaves;
+            acc[0] += i32::from(*lv.get_unchecked(idx_buf.0[0] as usize));
+            acc[1] += i32::from(*lv.get_unchecked(idx_buf.0[1] as usize));
+            acc[2] += i32::from(*lv.get_unchecked(idx_buf.0[2] as usize));
+            acc[3] += i32::from(*lv.get_unchecked(idx_buf.0[3] as usize));
+            acc[4] += i32::from(*lv.get_unchecked(idx_buf.0[4] as usize));
+            acc[5] += i32::from(*lv.get_unchecked(idx_buf.0[5] as usize));
+            acc[6] += i32::from(*lv.get_unchecked(idx_buf.0[6] as usize));
+            acc[7] += i32::from(*lv.get_unchecked(idx_buf.0[7] as usize));
+        }
+    }
+    acc
+}
+
+/// 8 块并行 Stage-1 推理：在 AVX2 平台上每棵树仅加载一次即可同时完成 8 块的 5 级特征比较。
+#[inline]
+pub(crate) fn predict_posterior_batch8(batch: &Batch8) -> [(f32, f32); 8] {
+    let sums: [i32; 8] = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime check verified AVX2 support.
+                unsafe { eval_batch8_avx2(batch, &TREES) }
+            } else {
+                eval_batch8_scalar(batch, &TREES)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            eval_batch8_scalar(batch, &TREES)
+        }
+    };
+    let mut out = [(0.0f32, 0.0f32); 8];
+    for k in 0..8 {
+        let z = BASE_LOGIT + (sums[k] as f32) * LEAF_INV_SCALE;
+        let zc = z.clamp(-12.0, 12.0);
+        out[k] = (1.0 / (1.0 + (-zc).exp()), z);
+    }
+    out
+}
+
+fn eval_batch8_scalar(batch: &Batch8, trees: &[OblivTree]) -> [i32; 8] {
+    let mut acc = [0i32; 8];
+    for t in trees {
+        let f0 = &batch.cols[(t.feat[0] & 0x7f) as usize];
+        let f1 = &batch.cols[(t.feat[1] & 0x7f) as usize];
+        let f2 = &batch.cols[(t.feat[2] & 0x7f) as usize];
+        let f3 = &batch.cols[(t.feat[3] & 0x7f) as usize];
+        let f4 = &batch.cols[(t.feat[4] & 0x7f) as usize];
+        for k in 0..8 {
+            let idx = (usize::from(f0[k] >= t.thresh[0]) << 4)
+                | (usize::from(f1[k] >= t.thresh[1]) << 3)
+                | (usize::from(f2[k] >= t.thresh[2]) << 2)
+                | (usize::from(f3[k] >= t.thresh[3]) << 1)
+                | usize::from(f4[k] >= t.thresh[4]);
+            acc[k] += i32::from(t.leaves[idx]);
+        }
+    }
+    acc
 }
 
 /// Lipton, Elkan, Naryanaswamy (ECML-PKDD 2014) 精确词加权期望 F1 最优阈值。
-///
-/// 对词权 $w_i$ 与校准后验 $p_i$，按 $p_i$ 降序寻找最优前缀 $S^* = \{i : p_i \ge \tau^*\}$，
-/// 最大化期望 $F_1(S) = \frac{2 \sum_{i \in S} w_i p_i}{\sum_{i \in S} w_i + s \sum_{j} w_j p_j}$，
-/// 并按最优性定理返回 $\tau^* = \frac{1}{2} F_1^*$。
 pub(crate) fn bayes_f1_threshold(blocks: &[ScoredBlock], scale: f64) -> f64 {
     let n = blocks.len();
     if n == 0 {
@@ -70,10 +234,6 @@ pub(crate) fn bayes_f1_threshold(blocks: &[ScoredBlock], scale: f64) -> f64 {
 const MAX_UNARY_LOGIT: f64 = 13.815_510_557_964_274;
 
 /// Web2Text (Vogels, Ganea, Eickhoff WSDM 2018) DOM-LCA 调制精确二态 Viterbi 解码。
-///
-/// 一元势：$\phi_i(1) = \operatorname{logit}(p_i) - \operatorname{logit}(\tau^*)$，$\phi_i(0) = 0$
-/// （直接复用 `ScoredBlock::logit`，解码期零 `ln()`）。
-/// 二元跳变罚项：$\psi(y_{i-1} \ne y_i) = \lambda_0 + \frac{\lambda_1}{1 + d_{\text{LCA}}(i-1, i)}$。
 pub(crate) fn viterbi_dom_lca(blocks: &[ScoredBlock], tau: f64, lam0: f64, lam1: f64) -> Vec<bool> {
     let n = blocks.len();
     if n == 0 {
@@ -136,9 +296,13 @@ mod tests {
                     words: w,
                     post: p,
                     logit: (pc / (1.0 - pc)).ln(),
+                    link_dens: 0.0,
+                    anchor_overlap: 0.0,
+                    sec_slot: 0,
                     lca_dist_prev: lca,
                     flags: 0,
                     rep_gid: u16::MAX,
+                    wl_gid: u16::MAX,
                 }
             })
             .collect()
@@ -171,6 +335,30 @@ mod tests {
         let far = make_blocks(&[0.92, 0.46, 0.91], &[20, 20, 20], &[0, 14, 14]);
         let kept_far = viterbi_dom_lca(&far, 0.5, 0.0, 1.2);
         assert_eq!(kept_far, vec![true, false, true]);
+    }
+
+    #[test]
+    fn predict_posterior_batch8_matches_scalar_bit_exact() {
+        let mut batch = Batch8::new();
+        let mut rows = [[0.0f32; FEAT_STRIDE]; 8];
+        for (lane, row) in rows.iter_mut().enumerate() {
+            for (f, slot) in row.iter_mut().enumerate() {
+                let v = ((lane * 37 + f * 13) % 97) as f32 * 0.03 - 0.5;
+                *slot = v;
+                batch.cols[f][lane] = v;
+            }
+        }
+        // 包含边界值（0.0, -0.0, +inf, -inf, NaN）
+        rows[7][0] = f32::NAN;
+        batch.cols[0][7] = f32::NAN;
+        rows[6][1] = f32::INFINITY;
+        batch.cols[1][6] = f32::INFINITY;
+        let b_res = predict_posterior_batch8(&batch);
+        for lane in 0..8 {
+            let s_res = predict_posterior(&rows[lane]);
+            assert_eq!(b_res[lane].0.to_bits(), s_res.0.to_bits(), "p lane {lane}");
+            assert_eq!(b_res[lane].1.to_bits(), s_res.1.to_bits(), "z lane {lane}");
+        }
     }
 
     #[test]

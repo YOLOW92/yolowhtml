@@ -6,7 +6,7 @@
 //! assert_eq!(doc.markdown, "# Hi\n\nHello, world.\n");
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod article;
 mod barrier;
@@ -202,7 +202,7 @@ fn process_dom(
     // 只取正文靠跳过规则去掉页面框架（导航、页眉页脚、侧边栏、链接密集块），其余整页保留。
     // 评测集上这比 Readability 式的"挑一个正文节点"更好：首页、产品页、落地页没有单一的文章节点，
     // 文章页的"文章信号"（og:type、单个 <article>）也不可靠。
-    let body = dom.get(body_or_root(dom));
+    let body = dom.body();
     let (mut metadata, raw_title) = metadata::extract_with_skipper(
         dom,
         html,
@@ -277,6 +277,8 @@ fn process_dom(
             is_declared_article: metadata.is_article,
             has_og_article: og_article,
             title_sig: title_sig.as_ref(),
+            raw_title: raw_title_str,
+            meta_desc: metadata.description.as_deref(),
         };
         article = content_model::select_mask(dom, &skipper, &pctx).and_then(|mask| {
             let md = markdown::Renderer::new(base.as_ref(), &skipper)
@@ -342,22 +344,25 @@ fn process_dom(
     // 还是几乎为空、页面又有 <noscript>：有的单页应用只在 <noscript> 里给不跑脚本的抓取器留一份内容。
     // 按 HTML 规范 <noscript> 里是纯文本，拆掉这层标签重新解析整页再抽一次，明显更长才用。
     // 整页重解析代价和页面一样大，而大多数 <noscript> 只是追踪像素、GTM iframe 或"请开启
-    // JavaScript"提示：先估一下 <noscript> 里最多能贡献多少文字，不可能达标就不重解析
-    let chars = text_chars(&markdown);
+    // JavaScript"提示：先估一下 <noscript> 里最多能贡献多少文字，不可能达标就不重解析。
+    // 这里只需知道是否低于 HIDDEN_FALLBACK_CHARS（200），有界计数避免对大文档重复扫全文两次。
+    let mut chars = text_chars_up_to(&markdown, HIDDEN_FALLBACK_CHARS);
     let wanted = HIDDEN_FALLBACK_CHARS.max(3 * chars);
     if chars < HIDDEN_FALLBACK_CHARS
         && chars + noscript_chars_bound(dom, opts) >= wanted
         && let Some(unwrapped) = unwrap_noscript(html)
     {
         let alt = process(&unwrapped, opts).markdown;
-        if text_chars(&alt) >= wanted {
+        let alt_chars = text_chars_up_to(&alt, wanted);
+        if alt_chars >= wanted {
             markdown = alt;
+            chars = alt_chars;
         }
     }
 
     // 视频页（YouTube 等）正文在播放器 JSON 里，HTML 路径看不到。正文为空时用页面声明的
     // VideoObject 补标题和简介，比交白卷有用，也比伪造正文诚实。
-    if text_chars(&markdown) < VIDEO_FALLBACK_MAX_CHARS
+    if chars < VIDEO_FALLBACK_MAX_CHARS
         && let Some(video) = jsonld::video_markdown(
             &metadata.json_ld,
             metadata.title.as_deref(),
@@ -694,27 +699,26 @@ fn render_strict(
     })
 }
 
-/// Markdown 里可见文字的非空白字符数：链接和图片的地址 `](...)` 不算。
-pub(crate) fn text_chars(md: &str) -> usize {
+/// Markdown 里可见文字的非空白字符数（链接和图片的地址 `](...)` 不算），数到 `limit` 即停。
+pub(crate) fn text_chars_up_to(md: &str, limit: usize) -> usize {
     let mut n = 0;
     let mut rest = md;
-    // 按字符找 `]`（走 memchr），再看后面是不是 `(`
-    while let Some(i) = rest.find(']') {
-        n += dom::count_non_whitespace(&rest[..i]);
+    while n < limit {
+        let Some(i) = rest.find(']') else {
+            return n + dom::count_non_whitespace_up_to(rest, limit - n);
+        };
+        n += dom::count_non_whitespace_up_to(&rest[..i], limit - n);
         rest = &rest[i + 1..];
         if rest.starts_with('(') {
             rest = rest.find(')').map_or("", |j| &rest[j + 1..]);
         }
     }
-    n + dom::count_non_whitespace(rest)
+    n
 }
 
-fn body_or_root(dom: &Html<'_>) -> yolowhtml_dom::NodeId {
-    dom.root()
-        .descendants()
-        .find(|n| n.as_element().is_some_and(|e| e.name() == "body"))
-        .unwrap_or_else(|| dom.root())
-        .id()
+/// Markdown 里可见文字的非空白字符数：链接和图片的地址 `](...)` 不算。
+pub(crate) fn text_chars(md: &str) -> usize {
+    text_chars_up_to(md, usize::MAX)
 }
 
 /// 页面里的 `<base href>` 优先于调用方给的 URL。

@@ -175,6 +175,11 @@ pub(crate) fn allows_paragraph(
                 | Tag::Figcaption,
             ) => true,
             Some(Tag::Div) => div || in_figcaption || crate::dom::is_heading(node),
+            // 非 `<p>` 排版的老文章（用 `<br><br>` 分段）常把正文直接放在块化 `<span>`/`<article>`/
+            // `<section>`/`<main>`/`<center>` 内；`div == true` 时与 `<div>` 同口径放行，避免误丢全文。
+            Some(Tag::Span | Tag::Article | Tag::Section | Tag::Main | Tag::Center) => {
+                div || in_figcaption
+            }
             Some(Tag::Button) => crate::extract::is_disclosure_header(node),
             _ => false,
         },
@@ -299,11 +304,7 @@ impl Renderer<'_> {
         if self.skipper.only_main() {
             trim_leading_chrome(&mut blocks);
         }
-        let mut out = blocks
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut out = join_blocks(&blocks);
         if !out.is_empty() {
             out.push('\n');
         }
@@ -388,11 +389,19 @@ impl Renderer<'_> {
 }
 
 fn join_blocks(blocks: &[Block]) -> String {
-    blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let cap: usize =
+        blocks.iter().map(|b| b.text.len()).sum::<usize>() + (blocks.len() - 1) * 2 + 1;
+    let mut out = String::with_capacity(cap);
+    for (i, b) in blocks.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&b.text);
+    }
+    out
 }
 
 /// 正文一级标题之前的站点框架：logo、站点名链接、"前往官网"、搜索框提示这类块，

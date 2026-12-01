@@ -77,26 +77,13 @@ pub(crate) fn extract_with_skipper(
     let mut citation_title = None;
     let mut date_head = dates::Head::default();
 
-    // 一遍遍历同时完成 metadata 与 dates::Head 收集；in_content_skip 追踪 dates::collect_head
-    // 原先跳过的 <p>/<table>/<ul>/<ol> 子树，保证 dates::Head 逐节点一致。
-    #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(
-        parent: NodeR<'a>,
-        in_content_skip: bool,
-        base: Option<&Url>,
-        m: &mut Metadata,
-        title_tag: &mut Option<String>,
-        raw_title: &mut Option<String>,
-        og_title: &mut Option<String>,
-        og_description: &mut Option<String>,
-        ld_blocks: &mut Vec<String>,
-        meta_published: &mut Vec<String>,
-        meta_modified: &mut Vec<String>,
-        time_modified: &mut Vec<String>,
-        citation_authors: &mut Vec<String>,
-        citation_title: &mut Option<String>,
-        date_head: &mut dates::Head<'a>,
-    ) {
+    // 一遍迭代遍历同时完成 metadata 与 dates::Head 收集；当 `<body>` 内不含任何元数据/脚本/时间标签时
+    // 直接 O(1) 跳过整棵 `<body>` 子树（免遍历万级正文 DOM 节点），结果与全树扫描逐节点一致。
+    let skip_body = !html.has_body_meta();
+    let mut stack: Vec<(NodeR<'_>, bool)> = Vec::with_capacity(64);
+    stack.push((html.root(), false));
+    while let Some((parent, in_content_skip)) = stack.pop() {
+        let base_len = stack.len();
         for node in parent.children() {
             let Some(el) = element(&node) else {
                 continue;
@@ -104,6 +91,7 @@ pub(crate) fn extract_with_skipper(
             let tag = el.tag();
             match tag {
                 Tag::Svg | Tag::Style | Tag::Code | Tag::Pre => continue,
+                Tag::Body if skip_body => continue,
                 Tag::Html => {
                     if m.language.is_none() {
                         m.language = el.attr("lang").and_then(clean);
@@ -113,7 +101,7 @@ pub(crate) fn extract_with_skipper(
                     let text: String = node.descendants().filter_map(|d| d.as_text()).collect();
                     title_tag.clone_from(&clean(&text));
                     if raw_title.is_none() {
-                        *raw_title = Some(text);
+                        raw_title = Some(text);
                     }
                     continue;
                 }
@@ -144,7 +132,7 @@ pub(crate) fn extract_with_skipper(
                             set_once(&mut m.author, content.clone())
                         }
                         "citation_author" => citation_authors.push(content.clone()),
-                        "citation_title" => set_once(citation_title, content.clone()),
+                        "citation_title" => set_once(&mut citation_title, content.clone()),
                         "citation_journal_title"
                         | "citation_conference_title"
                         | "citation_doi"
@@ -152,8 +140,8 @@ pub(crate) fn extract_with_skipper(
                         | "citation_arxiv_id" => {
                             m.extra.push((key.trim().to_string(), content.clone()))
                         }
-                        "og:title" => set_once(og_title, content.clone()),
-                        "og:description" => set_once(og_description, content.clone()),
+                        "og:title" => set_once(&mut og_title, content.clone()),
+                        "og:description" => set_once(&mut og_description, content.clone()),
                         "article:published_time"
                         | "datepublished"
                         | "og:published_time"
@@ -248,44 +236,11 @@ pub(crate) fn extract_with_skipper(
             if node.first_child().is_some() {
                 let next_skip =
                     in_content_skip || matches!(tag, Tag::P | Tag::Table | Tag::Ul | Tag::Ol);
-                walk(
-                    node,
-                    next_skip,
-                    base,
-                    m,
-                    title_tag,
-                    raw_title,
-                    og_title,
-                    og_description,
-                    ld_blocks,
-                    meta_published,
-                    meta_modified,
-                    time_modified,
-                    citation_authors,
-                    citation_title,
-                    date_head,
-                );
+                stack.push((node, next_skip));
             }
         }
+        stack[base_len..].reverse();
     }
-
-    walk(
-        html.root(),
-        false,
-        base,
-        &mut m,
-        &mut title_tag,
-        &mut raw_title,
-        &mut og_title,
-        &mut og_description,
-        &mut ld_blocks,
-        &mut meta_published,
-        &mut meta_modified,
-        &mut time_modified,
-        &mut citation_authors,
-        &mut citation_title,
-        &mut date_head,
-    );
 
     // 论文站（arXiv、PubMed、Google Scholar）用 citation_* 声明作者，正文里往往只有链接列表。
     // 先收进 metadata；JSON-LD 有作者时仍然以 JSON-LD 为准（下面会覆盖）。

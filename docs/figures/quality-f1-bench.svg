@@ -40,31 +40,31 @@
   <rect width="1040" height="360" rx="14" fill="#f8fafc" stroke="#e2e8f0"/>
   <rect x="0" y="0" width="1040" height="68" rx="14" fill="url(#headerGrad)"/>
   <rect x="0" y="54" width="1040" height="14" fill="url(#headerGrad)"/>
-  <text x="26" y="30" class="title">yolowhtml — Extraction Quality, Markdown Fidelity &amp; Publication Date Accuracy</text>
-  <text x="26" y="50" class="subtitle">Evaluated across 600 Markdown fidelity docs, AEB (150), WCXB (150), htmldate (1,000), and 166 hard web pages</text>
+  <text x="26" y="30" class="title">yolowhtml v0.2.0 — Extraction Quality, Markdown Fidelity &amp; Publication Date Accuracy</text>
+  <text x="26" y="50" class="subtitle">Evaluated across 600 Markdown fidelity docs, AEB (181), WebMainBench (545), WCXB Test (511), CleanEval (730) &amp; htmldate (1,000)</text>
   <rect x="803" y="19" width="215" height="28" rx="14" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
-  <text x="910.5" y="37" text-anchor="middle" class="badge" fill="#e0e7ff">Top Quality Across 5 Suites</text>
+  <text x="910.5" y="37" text-anchor="middle" class="badge" fill="#e0e7ff">Top Quality Across Suites</text>
   <rect x="20" y="84" width="493.0" height="256" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
-  <text x="38" y="109" class="panel-title">Main Content, Dates &amp; Hard Pages (F1 / Completion ↑)</text>
-  <text x="38" y="127" class="panel-sub">yolowhtml vs best competing tool on each benchmark</text>
+  <text x="38" y="109" class="panel-title">Main Content &amp; Publication Dates (F1 ↑)</text>
+  <text x="38" y="127" class="panel-sub">yolowhtml 0.2.0 vs best competing tool on each benchmark</text>
   <rect x="28" y="145" width="477.0" height="26" rx="5" fill="#eef2ff"/>
-  <text x="138" y="162" text-anchor="end" class="label-hi">AEB News (150p)</text>
-  <rect x="148" y="150" width="114.5" height="16" rx="4" fill="url(#primaryGrad)"/>
-  <text x="270.5" y="162" class="val-hi">0.954 F1  (vs trafilatura 0.950)</text>
+  <text x="138" y="162" text-anchor="end" class="label-hi">AEB News (181p)</text>
+  <rect x="148" y="150" width="114.4" height="16" rx="4" fill="url(#primaryGrad)"/>
+  <text x="270.4" y="162" class="val-hi">0.953 F1  (vs trafilatura 0.949)</text>
   <text x="138" y="197" text-anchor="end" class="label-hi">htmldate (1,000p)</text>
   <rect x="148" y="185" width="113.4" height="16" rx="4" fill="url(#tealGrad)"/>
   <text x="269.4" y="197" class="val-teal">0.945 F1  (ties htmldate @ 13x)</text>
   <rect x="28" y="215" width="477.0" height="26" rx="5" fill="#eef2ff"/>
-  <text x="138" y="232" text-anchor="end" class="label-hi">WCXB Test (150p)</text>
-  <rect x="148" y="220" width="103.9" height="16" rx="4" fill="url(#primaryGrad)"/>
-  <text x="259.9" y="232" class="val-hi">0.866 F1  (vs Readability 0.848)</text>
+  <text x="138" y="232" text-anchor="end" class="label-hi">CleanEval (730p)</text>
+  <rect x="148" y="220" width="111.4" height="16" rx="4" fill="url(#primaryGrad)"/>
+  <text x="267.4" y="232" class="val-hi">0.928 F1  (P 0.934 · 0.92 ms/p)</text>
   <text x="138" y="267" text-anchor="end" class="label-hi">WebMainBench</text>
-  <rect x="148" y="255" width="100.0" height="16" rx="4" fill="url(#tealGrad)"/>
-  <text x="256.0" y="267" class="val-teal">0.833 F1  (ties trafilatura 0.833)</text>
+  <rect x="148" y="255" width="105.6" height="16" rx="4" fill="url(#tealGrad)"/>
+  <text x="261.6" y="267" class="val-teal">0.880 F1  (vs Readability 0.840)</text>
   <rect x="28" y="285" width="477.0" height="26" rx="5" fill="#eef2ff"/>
-  <text x="138" y="302" text-anchor="end" class="label-hi">Hard Pages (166p)</text>
-  <rect x="148" y="290" width="86.8" height="16" rx="4" fill="url(#primaryGrad)"/>
-  <text x="242.8" y="302" class="val-hi">0.723 done  (vs crw 0.590)</text>
+  <text x="138" y="302" text-anchor="end" class="label-hi">WCXB Test (511p)</text>
+  <rect x="148" y="290" width="105.6" height="16" rx="4" fill="url(#primaryGrad)"/>
+  <text x="261.6" y="302" class="val-hi">0.880 F1  (vs Readability 0.848)</text>
   <rect x="527.0" y="84" width="493.0" height="256" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
   <text x="545.0" y="109" class="panel-title">HTML → Markdown Structural Fidelity (Mean F1 ↑)</text>
   <text x="545.0" y="127" class="panel-sub">600 generated docs · Tables, Code, Lists, Math, Escaping</text>

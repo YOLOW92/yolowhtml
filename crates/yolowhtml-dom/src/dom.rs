@@ -132,6 +132,10 @@ pub struct Html<'s> {
     pub(crate) truncated: bool,
     /// 文档中出现过 `<template>` 元素（供流式 Suspense 槽位解析零开销快速跳过）。
     pub(crate) has_template: bool,
+    /// `<body>` 建立后是否出现过 `<meta>`/`<link>`/`<script>`/`<title>`/`<time>` 元素（供元数据遍历 O(1) 跳过 `<body>`）。
+    pub(crate) has_body_meta: bool,
+    /// `<body>` 节点下标缓存（`NONE` 表示尚未确定或已摘除），使 `Html::body()` 为 O(1)。
+    pub(crate) body: u32,
 }
 
 /// Reusable allocation storage for parsing consecutive documents on one
@@ -221,6 +225,11 @@ impl<'s> Html<'s> {
         self.has_template
     }
 
+    /// `<body>` 建立后是否包含 `<meta>`/`<link>`/`<script>`/`<title>`/`<time>` 元素。
+    pub fn has_body_meta(&self) -> bool {
+        self.has_body_meta
+    }
+
     /// 节点总数。节点 id 的范围是 `0..len()`，可以用来开按节点下标索引的数组。
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -239,6 +248,19 @@ impl<'s> Html<'s> {
 
     /// 第一个 `<body>`，没有时返回根节点。
     pub fn body(&self) -> NodeRef<'_> {
+        if self.body != NONE
+            && (self.body as usize) < self.nodes.len()
+            && self.nodes[self.body as usize].parent != NONE
+            && matches!(
+                self.nodes[self.body as usize].data,
+                Data::Element { tag: Tag::Body, .. }
+            )
+        {
+            return NodeRef {
+                doc: self,
+                id: self.body,
+            };
+        }
         self.root()
             .descendants()
             .find(|n| n.tag() == Some(Tag::Body))
@@ -457,6 +479,12 @@ impl<'a> Element<'a> {
             Tag::Other => self.doc.str(self.name),
             t => t.name(),
         }
+    }
+
+    /// 元素是否带有任何属性（O(1) 判空，避免无属性元素的属性表遍历与哈希/自动机查询）。
+    #[inline]
+    pub fn has_attrs(&self) -> bool {
+        !self.attrs.is_empty()
     }
 
     /// 属性值，`name` 用小写。同名属性只保留第一个（规范如此）。

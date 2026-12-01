@@ -17,7 +17,7 @@
 //! assert_eq!(paragraphs, ["Fish & chips", "Peas"]);
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod builder;
 mod dom;

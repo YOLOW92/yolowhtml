@@ -75,7 +75,7 @@ fn parse_inner<'s>(
     let (src, mut nuls) = normalize(html);
     let (src, cut_src) = clamp(src, limits.input);
     nuls.retain(|&at| (at as usize) < src.len());
-    let (buf, nodes, attrs, cut_buf, has_template) = {
+    let (buf, nodes, attrs, cut_buf, has_template, has_body_meta, body) = {
         let mut tb = Builder::with_buffers(
             &src,
             std::mem::take(&mut scratch.buf),
@@ -89,7 +89,15 @@ fn parse_inner<'s>(
             Some((ns, name)) => fragment::run(&src, &mut tb, ns, name),
             None => tokenize(&src, &mut tb),
         }
-        (tb.buf, tb.nodes, tb.attrs, tb.truncated, tb.has_template)
+        (
+            tb.buf,
+            tb.nodes,
+            tb.attrs,
+            tb.truncated,
+            tb.has_template,
+            tb.has_body_meta,
+            tb.body,
+        )
     };
     Html {
         src,
@@ -98,6 +106,8 @@ fn parse_inner<'s>(
         attrs,
         truncated: cut_raw || cut_src || cut_buf,
         has_template,
+        has_body_meta,
+        body,
     }
 }
 
@@ -271,6 +281,8 @@ struct Builder<'a> {
     truncated: bool,
     /// 是否出现过 `<template>` 元素。
     has_template: bool,
+    /// `<body>` 建立后是否出现过 `<meta>`/`<link>`/`<script>`/`<title>`/`<time>` 元素。
+    has_body_meta: bool,
 }
 
 fn formatting(tag: Tag) -> bool {
@@ -534,6 +546,7 @@ impl<'a> Builder<'a> {
             buf_limit: MAX_BUF_LEN,
             truncated: false,
             has_template: false,
+            has_body_meta: false,
         }
     }
 
