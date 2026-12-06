@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 280" width="100%" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 286" width="100%" role="img">
   <defs>
     <linearGradient id="headerGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0f172a"/>
@@ -35,41 +35,41 @@
     .kpi-sub { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
     .badge { font: 700 10.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
     .code { font: 600 11.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #0f172a; }
-    .note { font: 400 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .note { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
   </style>
-  <rect width="1040" height="280" rx="14" fill="#f8fafc" stroke="#e2e8f0"/>
+  <rect width="1040" height="286" rx="14" fill="#f8fafc" stroke="#e2e8f0"/>
   <rect x="0" y="0" width="1040" height="68" rx="14" fill="url(#headerGrad)"/>
   <rect x="0" y="54" width="1040" height="14" fill="url(#headerGrad)"/>
-  <text x="26" y="30" class="title">Peak Worker Memory &amp; Arena Reuse — A2 HTML Main-Content Corpus</text>
-  <text x="26" y="50" class="subtitle">Zero-copy source slicing + contiguous Vec&lt;Node&gt; arena + ProcessWorkspace recycling across pages</text>
-  <rect x="740" y="19" width="278" height="28" rx="14" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
-  <text x="879.0" y="37" text-anchor="middle" class="badge" fill="#e0e7ff">20 MB Peak · 15.9 KiB L1 Model</text>
-  <rect x="20" y="84" width="493.0" height="178" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
-  <text x="38" y="109" class="panel-title">Peak Memory per Worker (MB ↓)</text>
-  <text x="38" y="127" class="panel-sub">A2 real-web HTML pages · Lower memory is better</text>
-  <rect x="28" y="142" width="477.0" height="24" rx="5" fill="#eef2ff"/>
-  <text x="116" y="158" text-anchor="end" class="label-hi">yolowhtml</text>
-  <rect x="126" y="146" width="17.0" height="16" rx="4" fill="url(#primaryGrad)"/>
-  <text x="153.0" y="158" class="val-hi">20 MB peak  (6.2x less than trafilatura)</text>
-  <text x="116" y="192" text-anchor="end" class="label">trafilatura</text>
-  <rect x="126" y="180" width="42.3" height="16" rx="4" fill="#94a3b8"/>
-  <text x="178.3" y="192" class="val">123 MB peak  (Python + lxml DOM)</text>
-  <text x="116" y="226" text-anchor="end" class="label">Readability+TD</text>
-  <rect x="126" y="214" width="132.0" height="16" rx="4" fill="#94a3b8"/>
-  <text x="268.0" y="226" class="val">1,200 MB peak  (60.8x more memory)</text>
-  <rect x="527.0" y="84" width="493.0" height="178" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
+  <text x="26" y="30" class="title">Peak Process Memory — PageSift CLI A2 HTML Corpus</text>
+  <text x="26" y="50" class="subtitle">Same-machine single-process CLI peak RSS (PageSift 1.1) · Zero-copy slicing + contiguous Vec&lt;Node&gt; arena</text>
+  <rect x="761" y="19" width="257" height="28" rx="14" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
+  <text x="889.5" y="37" text-anchor="middle" class="badge" fill="#e0e7ff">19.75 MB Peak · 16.2 KiB L1 Model</text>
+  <rect x="20" y="84" width="493.0" height="182" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
+  <text x="38" y="109" class="panel-title">Peak Process RSS (MB ↓)</text>
+  <text x="38" y="127" class="panel-sub">PageSift 1.1 single-process CLI · A2 real-web HTML · Lower is better</text>
+  <rect x="28" y="144" width="477.0" height="24" rx="5" fill="#eef2ff"/>
+  <text x="118" y="160" text-anchor="end" class="label-hi">yolowhtml</text>
+  <rect x="128" y="148" width="14.6" height="16" rx="4" fill="url(#primaryGrad)"/>
+  <text x="152.6" y="160" class="val-hi">19.75 MB peak (6.2× less than trafilatura)</text>
+  <text x="118" y="194" text-anchor="end" class="label">trafilatura</text>
+  <rect x="128" y="182" width="36.5" height="16" rx="4" fill="#94a3b8"/>
+  <text x="174.5" y="194" class="val">123 MB peak (Python + lxml DOM)</text>
+  <text x="118" y="228" text-anchor="end" class="label">Readability+TD</text>
+  <rect x="128" y="216" width="114.0" height="16" rx="4" fill="#94a3b8"/>
+  <text x="252.0" y="228" class="val">1,200 MB peak (60.8× more memory)</text>
+  <rect x="527.0" y="84" width="493.0" height="182" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
   <text x="545.0" y="109" class="panel-title">Why yolowhtml Uses So Little Memory</text>
-  <text x="545.0" y="127" class="panel-sub">Designed for high-concurrency LLM &amp; crawler pipelines</text>
-  <circle cx="549.0" cy="148" r="3" fill="#0d9488"/>
-  <text x="559.0" y="152" class="label-hi">Zero-copy text:</text>
-  <text x="679.0" y="152" class="note">Slices point straight into input &amp;str unless decoding entities.</text>
-  <circle cx="549.0" cy="174" r="3" fill="#0d9488"/>
-  <text x="559.0" y="178" class="label-hi">Compact u32 DOM:</text>
-  <text x="679.0" y="178" class="note">One flat Vec&lt;Node&gt;; no per-node Box/Arc heap headers.</text>
-  <circle cx="549.0" cy="200" r="3" fill="#0d9488"/>
-  <text x="559.0" y="204" class="label-hi">Single DOM build:</text>
-  <text x="679.0" y="204" class="note">Metadata, dates, main content &amp; links read the same tree.</text>
-  <circle cx="549.0" cy="226" r="3" fill="#0d9488"/>
-  <text x="559.0" y="230" class="label-hi">Arena recycling:</text>
-  <text x="679.0" y="230" class="note">process_with_workspace() reuses DOM &amp; skipper buffers.</text>
+  <text x="545.0" y="127" class="panel-sub">Low single-page footprint + optional ProcessWorkspace arena reuse</text>
+  <circle cx="549.0" cy="150" r="3" fill="#0d9488"/>
+  <text x="559.0" y="154" class="label-hi">Zero-copy text:</text>
+  <text x="683.0" y="154" class="note">Slices borrow input &amp;str directly unless decoding entities.</text>
+  <circle cx="549.0" cy="176" r="3" fill="#0d9488"/>
+  <text x="559.0" y="180" class="label-hi">Compact u32 DOM:</text>
+  <text x="683.0" y="180" class="note">One flat Vec&lt;Node&gt;; no per-node Box/Arc heap headers.</text>
+  <circle cx="549.0" cy="202" r="3" fill="#0d9488"/>
+  <text x="559.0" y="206" class="label-hi">L1-resident model:</text>
+  <text x="683.0" y="206" class="note">16.2 KiB weights on one shared DOM tree per standard page.</text>
+  <circle cx="549.0" cy="228" r="3" fill="#0d9488"/>
+  <text x="559.0" y="232" class="label-hi">Optional reuse:</text>
+  <text x="683.0" y="232" class="note">Workers can recycle buffers via process_with_workspace().</text>
 </svg>

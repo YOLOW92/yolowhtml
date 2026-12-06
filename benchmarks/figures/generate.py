@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate SVG benchmark charts and architecture diagrams for yolowhtml 0.1.0."""
+"""Generate SVG benchmark charts and architecture diagrams for yolowhtml 0.2.0."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def svg_doc(width: int, height: int, body: list[str]) -> str:
         f"    .kpi-sub {{ font: 400 10.5px {FONT_SANS}; fill: {MUTED}; }}\n"
         f"    .badge {{ font: 700 10.5px {FONT_MONO}; }}\n"
         f"    .code {{ font: 600 11.5px {FONT_MONO}; fill: {TEXT}; }}\n"
-        f"    .note {{ font: 400 11px {FONT_SANS}; fill: {SUB}; }}\n"
+        f"    .note {{ font: 400 10.5px {FONT_SANS}; fill: {SUB}; }}\n"
         "  </style>\n"
         f'  <rect width="{width}" height="{height}" rx="14" fill="{BG}" stroke="{BORDER}"/>\n'
         + "\n".join(body)
@@ -112,22 +112,22 @@ def card_box(x: float, y: float, w: float, h: float, title: str = "", sub: str =
 
 
 def make_hero_html_bench() -> None:
-    width, height = 1040, 440
+    width, height = 1040, 456
     body = header_band(
         width,
-        "yolowhtml — HTML to Markdown & Main-Content Extraction Benchmark",
-        "i7-10700 · 15 GB RAM · Zero-copy arena DOM + single-pass content & metadata extraction",
-        "0.24 ms/page · 1.000 F1",
+        "yolowhtml v0.2.0 — HTML to Markdown & Main-Content Extraction Benchmark",
+        "i7-10700 · 15 GB RAM · Zero-copy arena DOM + 16.2 KiB L1-resident two-stage model + AVX2 SIMD",
+        "0.19 ms/page · 1.000 F1",
     )
 
     kpis = [
-        ("0.24 ms/page", "HTML → Markdown Speed", "8.12x faster than Turndown (1.9 ms)", INDIGO, INDIGO_SOFT, INDIGO_BORDER),
-        ("1.0 ms/page", "Main Content (597 pages)", "7.26x faster than crw (7.4 ms)", TEAL, TEAL_SOFT, TEAL_BORDER),
-        ("1.000 F1", "Markdown Structure Fidelity", "600 docs · 15 categories · vs 0.936", EMERALD, EMERALD_SOFT, EMERALD_BORDER),
-        ("20 MB Peak", "Per-Worker Memory (A2)", "60.8x less than Readability+Turndown", BLUE, BLUE_SOFT, BLUE_BORDER),
+        ("0.19 ms/page", "HTML → Markdown Speed", "10.3× faster than Turndown (1.95 ms)", INDIGO, INDIGO_SOFT, INDIGO_BORDER),
+        ("0.57 ms p50", "Main Content (AEB 181p)", "52.5× faster than trafilatura (29.9 ms)", TEAL, TEAL_SOFT, TEAL_BORDER),
+        ("0.880 / 0.953", "WMB-545 & AEB-181 F1", "vs 0.840* Readability+TD · 0.949 traf.", EMERALD, EMERALD_SOFT, EMERALD_BORDER),
+        ("1.000 F1", "Markdown Structure Fidelity", "600 docs · 15 categories · vs 0.936", BLUE, BLUE_SOFT, BLUE_BORDER),
     ]
     kw = (width - 40 - 36) / 4
-    for i, (num, t, s, col, bg, bd) in enumerate(kpis):
+    for i, (num, t, s, col, _bg, bd) in enumerate(kpis):
         kx = 20 + i * (kw + 12)
         ky = 82
         body.extend([
@@ -141,18 +141,18 @@ def make_hero_html_bench() -> None:
     # Left panel: Main-content extraction latency (p50 ms/page ↓)
     pw = (width - 54) / 2
     py, ph = 172, 248
-    body.extend(card_box(20, py, pw, ph, "Main-Content Extraction Speed (p50 ms/page ↓)", "Firecrawl 597-page corpus · Single thread · Lower is faster"))
+    body.extend(card_box(20, py, pw, ph, "Main-Content Extraction Speed (p50 ms/page ↓)", "AEB 181-page corpus · Single thread · Same machine · Lower is faster"))
 
     rows_left = [
-        ("yolowhtml", 1.0, "1.0 ms/page  (7.26x faster · 6,489 pages/s @ 16T)", True),
-        ("crw (Rust)", 7.4, "7.4 ms/page  (p95 36.0 ms)", False),
-        ("trafilatura", 21.2, "21.2 ms/page  (p95 136 ms)", False),
-        ("Crawl4AI 0.9", 38.6, "38.6 ms/page  (p95 157 ms)", False),
-        ("MarkItDown", 40.4, "40.4 ms/page  (p95 145 ms)", False),
-        ("Readability+TD", 174.0, "174.0 ms/page  (p95 1,170 ms)", False),
+        ("yolowhtml 0.2", 0.57, "0.57 ms/page  (F1 0.953 · p95 1.23 ms)", True),
+        ("dom_smoothie", 3.65, "3.65 ms/page  (F1 0.936 · 6.4× slower)", False),
+        ("crw (Rust)", 8.65, "8.65 ms/page  (F1 0.848 · 15.2× slower)", False),
+        ("trafilatura", 29.93, "29.93 ms/page (F1 0.949 · 52.5× slower)", False),
+        ("Readability", 99.90, "99.90 ms/page (F1 0.937 · 175× slower)", False),
+        ("Crawl4AI 0.9", 120.02, "120.0 ms/page (F1 0.791 · 211× slower)", False),
     ]
     bx = 128
-    bw = pw - 128 - 265
+    bw = 100.0
     for idx, (name, val, label, hi) in enumerate(rows_left):
         ry = py + 62 + idx * 29
         if hi:
@@ -160,8 +160,7 @@ def make_hero_html_bench() -> None:
         body.append(
             f'  <text x="{bx - 10}" y="{ry + 12}" text-anchor="end" class="{"label-hi" if hi else "label"}">{escape(name)}</text>'
         )
-        # Visual bar proportional to speed (1 / val^0.45) or latency? Let's plot latency with power scale so lower bar = faster!
-        w = max((val / 174.0) ** 0.45 * bw, 8.0)
+        w = max((val / 120.02) ** 0.48 * bw, 8.0)
         fill = "url(#primaryGrad)" if hi else SLATE_BAR
         body.append(f'  <rect x="{bx}" y="{ry}" width="{w:.1f}" height="16" rx="4" fill="{fill}"/>')
         body.append(
@@ -173,15 +172,15 @@ def make_hero_html_bench() -> None:
     body.extend(card_box(rx, py, pw, ph, "HTML → Markdown & Date Speed (ms/page ↓)", "600 generated docs & 1,000 htmldate pages · Lower is faster"))
 
     rows_right = [
-        ("yolowhtml (MD)", 0.24, "0.24 ms/page  (8.12x faster · F1 1.000)", True),
+        ("yolowhtml (MD)", 0.19, "0.19 ms/page  (10.3× faster · F1 1.000)", True),
         ("Turndown (MD)", 1.95, "1.95 ms/page  (F1 0.799)", False),
         ("html2text (MD)", 2.10, "2.10 ms/page  (F1 0.852)", False),
         ("markdownify (MD)", 5.40, "5.40 ms/page  (F1 0.936)", False),
-        ("yolowhtml (Date)", 0.31, "0.31 ms/page  (6.45x faster · F1 0.945)", True),
+        ("yolowhtml (Date)", 0.31, "0.31 ms/page  (13.0× vs ext · F1 0.945)", True),
         ("htmldate (Date)", 4.04, "4.04 ms/page  (extensive · F1 0.945)", False),
     ]
     bx2 = rx + 132
-    bw2 = pw - 132 - 235
+    bw2 = 104.0
     for idx, (name, val, label, hi) in enumerate(rows_right):
         ry = py + 62 + idx * 29
         if hi:
@@ -189,38 +188,44 @@ def make_hero_html_bench() -> None:
         body.append(
             f'  <text x="{bx2 - 10:.1f}" y="{ry + 12}" text-anchor="end" class="{"label-hi" if hi else "label"}">{escape(name)}</text>'
         )
-        w = max((val / 5.40) ** 0.55 * bw2, 8.0)
+        w = max((val / 5.40) ** 0.55 * bw2, 12.0)
         fill = "url(#tealGrad)" if hi else SLATE_BAR
         body.append(f'  <rect x="{bx2:.1f}" y="{ry}" width="{w:.1f}" height="16" rx="4" fill="{fill}"/>')
         body.append(
             f'  <text x="{bx2 + w + 8:.1f}" y="{ry + 12}" class="{"val-teal" if hi else "val"}">{escape(label)}</text>'
         )
 
+    body.append(
+        '  <text x="24" y="442" class="kpi-sub">'
+        + escape("*150-page A1 sample (Readability+TD). Date speedup: 13.0× faster vs htmldate extensive (4.04 ms, F1 0.945); 6.45× vs fast (2.00 ms, F1 0.924).")
+        + "</text>"
+    )
+
     (OUT / "hero-html-bench.svg").write_text(svg_doc(width, height, body), encoding="utf-8")
 
 
 def make_quality_f1_bench() -> None:
-    width, height = 1040, 360
+    width, height = 1040, 384
     body = header_band(
         width,
-        "yolowhtml — Extraction Quality, Markdown Fidelity & Publication Date Accuracy",
-        "Evaluated across 600 Markdown fidelity docs, AEB (150), WCXB (150), htmldate (1,000), and 166 hard web pages",
-        "Top Quality Across 5 Suites",
+        "yolowhtml v0.2.0 — Extraction Quality, Markdown Fidelity & Date Accuracy",
+        "Evaluated across 600 Markdown fidelity docs, AEB (181), WebMainBench (545), WCXB Test (511), CleanEval (730) & htmldate (1,000)",
+        "Top Quality Across Suites",
     )
 
     pw = (width - 54) / 2
-    py, ph = 84, 256
-    body.extend(card_box(20, py, pw, ph, "Main Content, Dates & Hard Pages (F1 / Completion ↑)", "yolowhtml vs best competing tool on each benchmark"))
+    py, ph = 84, 264
+    body.extend(card_box(20, py, pw, ph, "Main Content & Publication Dates (F1 ↑)", "yolowhtml 0.2.0 vs best competing tool on each benchmark"))
 
     left_rows = [
-        ("AEB News (150p)", 0.954, "0.954 F1  (vs trafilatura 0.950)", "primary"),
-        ("htmldate (1,000p)", 0.945, "0.945 F1  (ties htmldate @ 13x)", "teal"),
-        ("WCXB Test (150p)", 0.866, "0.866 F1  (vs Readability 0.848)", "primary"),
-        ("WebMainBench", 0.833, "0.833 F1  (ties trafilatura 0.833)", "teal"),
-        ("Hard Pages (166p)", 0.723, "0.723 done  (vs crw 0.590)", "primary"),
+        ("AEB News (181p)", 0.953, "0.953 F1 (vs trafilatura 0.949)", "primary"),
+        ("htmldate (1,000p)", 0.945, "0.945 F1 (ties htmldate ext @ 13.0×)", "teal"),
+        ("CleanEval (730p)", 0.928, "0.928 F1 (P 0.934 · 0.92 ms/p)", "primary"),
+        ("WebMainBench", 0.880, "0.880 F1 (vs Readability+TD 0.840*)", "teal"),
+        ("WCXB Test (511p)", 0.880, "0.880 F1 (vs Readability+TD 0.848*)", "primary"),
     ]
     bx = 148
-    bw = pw - 148 - 225
+    bw = 86.0
     for idx, (name, sc, label, kind) in enumerate(left_rows):
         ry = py + 66 + idx * 35
         if kind == "primary":
@@ -245,7 +250,7 @@ def make_quality_f1_bench() -> None:
         ("Turndown", 0.799, "0.799 F1  (Tables 0.00 · Math 0.17)", "other"),
     ]
     bx2 = rx + 114
-    bw2 = pw - 114 - 252
+    bw2 = 100.0
     for idx, (name, sc, label, kind) in enumerate(right_rows):
         ry = py + 66 + idx * 35
         hi = kind == "primary"
@@ -260,52 +265,58 @@ def make_quality_f1_bench() -> None:
         body.append(f'  <rect x="{bx2:.1f}" y="{ry}" width="{w:.1f}" height="16" rx="4" fill="{fill}"/>')
         body.append(f'  <text x="{bx2 + w + 8:.1f}" y="{ry + 12}" class="{cls}">{escape(label)}</text>')
 
+    body.append(
+        '  <text x="24" y="368" class="kpi-sub">'
+        + escape("*150-page A1 sample on WebMainBench (0.840*) & WCXB (0.848*). Dates: 13.0× faster vs htmldate extensive (4.04 ms); 6.45× vs fast (2.00 ms, F1 0.924).")
+        + "</text>"
+    )
+
     (OUT / "quality-f1-bench.svg").write_text(svg_doc(width, height, body), encoding="utf-8")
 
 
 def make_memory_bench() -> None:
-    width, height = 1040, 280
+    width, height = 1040, 286
     body = header_band(
         width,
-        "Peak Worker Memory & Arena Reuse — A2 HTML Main-Content Corpus",
-        "Zero-copy source slicing + contiguous Vec<Node> arena + ProcessWorkspace recycling across pages",
-        "20 MB Peak · #![forbid(unsafe_code)]",
+        "Peak Process Memory — PageSift CLI A2 HTML Corpus",
+        "Same-machine single-process CLI peak RSS (PageSift 1.1) · Zero-copy slicing + contiguous Vec<Node> arena",
+        "19.75 MB Peak · 16.2 KiB L1 Model",
     )
 
     pw = (width - 54) / 2
-    py, ph = 84, 178
-    body.extend(card_box(20, py, pw, ph, "Peak Memory per Worker (MB ↓)", "A2 real-web HTML pages · Lower memory is better"))
+    py, ph = 84, 182
+    body.extend(card_box(20, py, pw, ph, "Peak Process RSS (MB ↓)", "PageSift 1.1 single-process CLI · A2 real-web HTML · Lower is better"))
 
     rows = [
-        ("yolowhtml", 20.0, "20 MB peak  (6.2x less than trafilatura)", True),
-        ("trafilatura", 123.0, "123 MB peak  (Python + lxml DOM)", False),
-        ("Readability+TD", 1200.0, "1,200 MB peak  (60.8x more memory)", False),
+        ("yolowhtml", 19.75, "19.75 MB peak (6.2× less than trafilatura)", True),
+        ("trafilatura", 123.0, "123 MB peak (Python + lxml DOM)", False),
+        ("Readability+TD", 1200.0, "1,200 MB peak (60.8× more memory)", False),
     ]
-    bx = 126
-    bw = pw - 126 - 235
+    bx = 128
+    bw = 114.0
     for idx, (name, val, label, hi) in enumerate(rows):
-        ry = py + 62 + idx * 34
+        ry = py + 64 + idx * 34
         if hi:
             body.append(f'  <rect x="28" y="{ry - 4}" width="{pw - 16:.1f}" height="24" rx="5" fill="{INDIGO_SOFT}"/>')
         body.append(f'  <text x="{bx - 10}" y="{ry + 12}" text-anchor="end" class="{"label-hi" if hi else "label"}">{escape(name)}</text>')
-        w = max((val / 1200.0) ** 0.5 * bw, 10.0)
+        w = max((val / 1200.0) ** 0.5 * bw, 12.0)
         fill = "url(#primaryGrad)" if hi else SLATE_BAR
         body.append(f'  <rect x="{bx}" y="{ry}" width="{w:.1f}" height="16" rx="4" fill="{fill}"/>')
         body.append(f'  <text x="{bx + w + 10:.1f}" y="{ry + 12}" class="{"val-hi" if hi else "val"}">{escape(label)}</text>')
 
     rx = 20 + pw + 14
-    body.extend(card_box(rx, py, pw, ph, "Why yolowhtml Uses So Little Memory", "Designed for high-concurrency LLM & crawler pipelines"))
+    body.extend(card_box(rx, py, pw, ph, "Why yolowhtml Uses So Little Memory", "Low single-page footprint + optional ProcessWorkspace arena reuse"))
     bullets = [
-        ("Zero-copy text:", "Slices point straight into input &str unless decoding entities."),
+        ("Zero-copy text:", "Slices borrow input &str directly unless decoding entities."),
         ("Compact u32 DOM:", "One flat Vec<Node>; no per-node Box/Arc heap headers."),
-        ("Single DOM build:", "Metadata, dates, main content & links read the same tree."),
-        ("Arena recycling:", "process_with_workspace() reuses DOM & skipper buffers."),
+        ("L1-resident model:", "16.2 KiB weights on one shared DOM tree per standard page."),
+        ("Optional reuse:", "Workers can recycle buffers via process_with_workspace()."),
     ]
     for i, (head, desc) in enumerate(bullets):
-        by = py + 68 + i * 26
+        by = py + 70 + i * 26
         body.append(f'  <circle cx="{rx + 22:.1f}" cy="{by - 4}" r="3" fill="{TEAL}"/>')
         body.append(f'  <text x="{rx + 32:.1f}" y="{by}" class="label-hi">{escape(head)}</text>')
-        body.append(f'  <text x="{rx + 152:.1f}" y="{by}" class="note">{escape(desc)}</text>')
+        body.append(f'  <text x="{rx + 156:.1f}" y="{by}" class="note">{escape(desc)}</text>')
 
     (OUT / "memory-bench.svg").write_text(svg_doc(width, height, body), encoding="utf-8")
 
@@ -314,8 +325,8 @@ def make_architecture() -> None:
     width, height = 1040, 370
     body = header_band(
         width,
-        "yolowhtml Architecture — Single-Pass Arena DOM to Clean Markdown",
-        "Two focused MIT crates: yolowhtml-dom (HTML5 arena parser & CSS selectors) + yolowhtml (extraction & Markdown)",
+        "yolowhtml v0.2.0 Architecture — Single-Pass Arena DOM to Clean Markdown",
+        "Two published MIT crates: yolowhtml-dom (HTML5 arena parser & CSS selectors) + yolowhtml (extraction & Markdown)",
         "Rust 2024 · MIT",
     )
 
@@ -327,7 +338,7 @@ def make_architecture() -> None:
                 "Single-pass tokenizer (memchr)",
                 "Flat Vec<Node> + u32 NodeId",
                 "HTML5 implicit tags & scopes",
-                "Foster parenting & foreign SVG",
+                "React Streaming SSR slots",
                 "CSS selectors (:nth-child, :not)",
             ],
             INDIGO,
@@ -350,13 +361,13 @@ def make_architecture() -> None:
         ),
         (
             "3. Main Content",
-            "Hybrid Skipper & Arbitration",
+            "16.2 KiB L1 Two-Stage Model",
             [
-                "Nav/footer/ad/link-wall skipper",
-                "Container vs Readability root",
-                "50% prose share safety guard",
-                "Auto relax: LinkBlocks -> All",
-                "<noscript> & Video fallback",
+                "122 DOM / 1-WL / CETD feats",
+                "AVX2 8-block oblivious trees",
+                "RTS + Empirical Bayes Stage-2",
+                "Bayes F1 + DOM-LCA Viterbi",
+                "Deterministic safety fallbacks",
             ],
             TEAL,
             TEAL_SOFT,
@@ -380,10 +391,10 @@ def make_architecture() -> None:
             "5. Diagnostics",
             "Barriers, Links & Hashes",
             [
-                "Paywall / CAPTCHA / Bot barrier",
+                "LoginWall / CAPTCHA / Bot barrier",
                 "Coverage completeness checks",
                 "Resolved links & srcset images",
-                "BLAKE3 + SimHash fingerprints",
+                "BLAKE3 fingerprints",
                 "JS API/link scanner (scan_script)",
             ],
             AMBER,
@@ -405,8 +416,8 @@ def make_architecture() -> None:
         ])
         for j, b in enumerate(bullets):
             by = sy + 68 + j * 24
-            body.append(f'  <circle cx="{sx + 15:.1f}" cy="{by - 4}" r="2.5" fill="{col}"/>')
-            body.append(f'  <text x="{sx + 23:.1f}" y="{by}" class="note">{escape(b)}</text>')
+            body.append(f'  <circle cx="{sx + 13:.1f}" cy="{by - 4}" r="2.5" fill="{col}"/>')
+            body.append(f'  <text x="{sx + 20:.1f}" y="{by}" class="note">{escape(b)}</text>')
         if i < 4:
             ax1 = sx + sw + 2
             ax2 = sx + sw + 14
@@ -418,7 +429,7 @@ def make_architecture() -> None:
         f'  <rect x="20" y="{by}" width="{width - 40}" height="54" rx="10" fill="{CARD}" stroke="{BORDER}" filter="url(#cardShadow)"/>',
         f'  <text x="38" y="{by + 23}" class="label-hi">Unified Output: Document</text>',
         f'  <text x="215" y="{by + 23}" class="code">markdown · metadata · barrier · coverage · plain_text · html · links · images · fingerprints</text>',
-        f'  <text x="38" y="{by + 42}" class="panel-sub">#![forbid(unsafe_code)] across both yolowhtml-dom and yolowhtml · Zero-allocation reuse via ProcessWorkspace · Powers PageSift 1.2.7+</text>',
+        f'  <text x="38" y="{by + 42}" class="panel-sub">#![deny(unsafe_op_in_unsafe_fn)] · Runtime-detected AVX2 SIMD + scalar path · Optional ProcessWorkspace reuse</text>',
     ])
 
     (OUT / "architecture.svg").write_text(svg_doc(width, height, body), encoding="utf-8")

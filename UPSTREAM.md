@@ -11,6 +11,6 @@ Copied and renamed:
 | `pagesift-testkit` | `crates/yolowhtml-testkit` |
 | `pagesift-sys` | `crates/yolowhtml-sys` |
 
-The code is the same implementation, with package names, repository metadata, and the license (MIT here; PageSift itself remains AGPL-3.0-only) updated. The copyright owner relicensed this extracted code under MIT. PageSift `1.2.7+` depends directly on `yolowhtml` and `yolowhtml-dom`.
+The code is the same implementation, with package names, repository metadata, and the license (`MIT` here; PageSift was `AGPL-3.0-only` at extraction time and now uses `Apache-2.0`) updated. The copyright owner relicensed this extracted code under MIT. PageSift `1.2.7+` depends directly on `yolowhtml` and `yolowhtml-dom`.
 
 Public API entry points: `yolowhtml::process`, `yolowhtml::process_with_workspace`, `yolowhtml::extract_metadata`, `yolowhtml::Options`, and `yolowhtml_dom::Html::parse` / `yolowhtml_dom::Selector`.
